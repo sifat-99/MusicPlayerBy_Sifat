@@ -1,0 +1,18 @@
+[package]
+name = "zofio-core"
+description = "ZOFIO models and rules. No I/O, so it also compiles to WASM for the UI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+fastrand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

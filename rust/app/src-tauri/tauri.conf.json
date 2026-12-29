@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ZOFIO",
+  "identifier": "com.sifat.dev.zofio",
+  "build": {
+    "beforeBuildCommand": { "script": "trunk build --release --offline", "cwd": "../ui" },
+    "beforeDevCommand": { "script": "trunk serve --offline", "cwd": "../ui" },
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "ZOFIO",
+        "width": 1000,
+        "height": 720,
+        "minWidth": 340,
+        "minHeight": 520,
+        "backgroundColor": "#0A0A0A",
+        "theme": "Dark"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' artwork: http://artwork.localhost; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "category": "Music",
+    "copyright": "Copyright © 2025 Sifat",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "targets": ["app", "dmg", "nsis", "deb", "appimage"],
+    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" }
+  }
+}

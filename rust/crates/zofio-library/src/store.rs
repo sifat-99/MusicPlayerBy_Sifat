@@ -1,0 +1,208 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, Transaction, params};
+use thiserror::Error;
+use zofio_core::{Favorites, Settings, Track, TrackKey};
+
+/// One entry per schema version. Only ever append: released entries must not change.
+const MIGRATIONS: &[&str] = &["
+    CREATE TABLE settings (
+        name  TEXT PRIMARY KEY,
+        value TEXT NOT NULL              -- JSON
+    ) STRICT;
+    CREATE TABLE tracks (
+        key         TEXT PRIMARY KEY,
+        track       TEXT NOT NULL,       -- JSON
+        size_bytes  INTEGER,
+        modified_ms INTEGER
+    ) STRICT;
+    CREATE TABLE favorites (
+        key      TEXT PRIMARY KEY,
+        track    TEXT NOT NULL,          -- JSON
+        position INTEGER NOT NULL
+    ) STRICT;
+"];
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+    #[error("stored data could not be read: {0}")]
+    Data(#[from] serde_json::Error),
+    #[error(
+        "the database was made by a newer version of ZOFIO (schema {found}, supported {supported})"
+    )]
+    TooNew { found: u32, supported: u32 },
+}
+
+/// Size and modification time, used to skip unchanged files when rescanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub size_bytes: i64,
+    pub modified_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedTrack {
+    pub track: Track,
+    /// `None` for tracks that are not plain files.
+    pub stamp: Option<FileStamp>,
+}
+
+pub struct Store {
+    connection: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let connection = Connection::open(path)?;
+        connection.pragma_update(None, "journal_mode", "WAL")?;
+        Self::prepare(connection)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(mut connection: Connection) -> Result<Self, StoreError> {
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let supported = MIGRATIONS.len() as u32;
+        if found > supported {
+            return Err(StoreError::TooNew { found, supported });
+        }
+        let transaction = connection.transaction()?;
+        for migration in &MIGRATIONS[found as usize..] {
+            transaction.execute_batch(migration)?;
+        }
+        transaction.pragma_update(None, "user_version", supported)?;
+        transaction.commit()?;
+        Ok(Self { connection })
+    }
+
+    /// Returns the defaults for anything not saved yet.
+    pub fn settings(&self) -> Result<Settings, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT name, value FROM settings")?;
+        let mut rows = statement.query([])?;
+        let mut values = serde_json::Map::new();
+        while let Some(row) = rows.next()? {
+            let value: String = row.get(1)?;
+            values.insert(row.get(0)?, serde_json::from_str(&value)?);
+        }
+        let settings: Settings = serde_json::from_value(values.into())?;
+        Ok(settings.normalized())
+    }
+
+    pub fn save_settings(&mut self, settings: &Settings) -> Result<(), StoreError> {
+        let settings = serde_json::to_value(settings.clone().normalized())?;
+        self.write(|transaction| {
+            let mut statement = transaction
+                .prepare("INSERT OR REPLACE INTO settings (name, value) VALUES (?1, ?2)")?;
+            for (name, value) in settings.as_object().into_iter().flatten() {
+                statement.execute(params![name, value.to_string()])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn favorites(&self) -> Result<Favorites, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT track FROM favorites ORDER BY position")?;
+        let mut rows = statement.query([])?;
+        let mut tracks: Vec<Track> = Vec::new();
+        while let Some(row) = rows.next()? {
+            tracks.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(Favorites::new(tracks))
+    }
+
+    pub fn save_favorites(&mut self, favorites: &Favorites) -> Result<(), StoreError> {
+        self.write(|transaction| {
+            transaction.execute("DELETE FROM favorites", [])?;
+            let mut statement = transaction
+                .prepare("INSERT INTO favorites (key, track, position) VALUES (?1, ?2, ?3)")?;
+            for (position, track) in favorites.tracks().iter().enumerate() {
+                statement.execute(params![
+                    track.key().as_str(),
+                    serde_json::to_string(track)?,
+                    position as i64
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn tracks(&self) -> Result<Vec<Track>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT track FROM tracks ORDER BY key")?;
+        let mut rows = statement.query([])?;
+        let mut tracks = Vec::new();
+        while let Some(row) = rows.next()? {
+            tracks.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(tracks)
+    }
+
+    /// The stamp each file had when it was last indexed.
+    pub fn file_stamps(&self) -> Result<HashMap<TrackKey, FileStamp>, StoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT key, size_bytes, modified_ms FROM tracks
+             WHERE size_bytes IS NOT NULL AND modified_ms IS NOT NULL",
+        )?;
+        let stamps = statement
+            .query_map([], |row| {
+                let key: String = row.get(0)?;
+                let stamp = FileStamp {
+                    size_bytes: row.get(1)?,
+                    modified_ms: row.get(2)?,
+                };
+                Ok((key.into(), stamp))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(stamps)
+    }
+
+    /// Saves one scan's results in a single step: all of it is stored, or none.
+    pub fn update_tracks(
+        &mut self,
+        changed: &[IndexedTrack],
+        removed: &[TrackKey],
+    ) -> Result<(), StoreError> {
+        self.write(|transaction| {
+            let mut delete = transaction.prepare("DELETE FROM tracks WHERE key = ?1")?;
+            for key in removed {
+                delete.execute([key.as_str()])?;
+            }
+            let mut upsert = transaction.prepare(
+                "INSERT OR REPLACE INTO tracks (key, track, size_bytes, modified_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for IndexedTrack { track, stamp } in changed {
+                upsert.execute(params![
+                    track.key().as_str(),
+                    serde_json::to_string(track)?,
+                    stamp.map(|s| s.size_bytes),
+                    stamp.map(|s| s.modified_ms)
+                ])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `work` in a transaction, which is undone if it fails.
+    fn write(
+        &mut self,
+        work: impl FnOnce(&Transaction<'_>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let transaction = self.connection.transaction()?;
+        work(&transaction)?;
+        transaction.commit()?;
+        Ok(())
+    }
+}

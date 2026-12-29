@@ -1,0 +1,16 @@
+//! ZOFIO's screens. They only show state and send requests: `zofio-app` does the work.
+
+mod app;
+mod bridge;
+mod color;
+mod icon;
+mod pages;
+mod parts;
+mod player;
+mod settings;
+mod shell;
+
+fn main() {
+    console_error_panic_hook::set_once();
+    leptos::mount::mount_to_body(shell::Shell);
+}

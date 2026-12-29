@@ -1,0 +1,17 @@
+//! Models and rules shared by the ZOFIO backend and UI. This crate does no I/O.
+
+pub mod favorites;
+pub mod filename;
+pub mod folder;
+pub mod ipc;
+pub mod library;
+pub mod queue;
+pub mod settings;
+pub mod track;
+pub mod version;
+
+pub use favorites::Favorites;
+pub use queue::Queue;
+pub use settings::{AppMode, Settings};
+pub use track::{Artwork, Source, Track, TrackKey};
+pub use version::{AppVersion, VersionError};

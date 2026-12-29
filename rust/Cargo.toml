@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["app/src-tauri", "app/ui", "crates/*"]
+# The window needs the system's web view and `zofio-ui` is only useful as WASM.
+default-members = ["crates/*"]
+
+[workspace.package]
+version = "3.0.0-dev"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[workspace.dependencies]
+zofio-audio = { path = "crates/zofio-audio" }
+zofio-core = { path = "crates/zofio-core" }
+zofio-library = { path = "crates/zofio-library" }
+cpal = "0.18"
+fastrand = { version = "2", default-features = false }
+lofty = "0.26"
+rtrb = "0.3"
+rubato = "5"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signalsmith-stretch = "0.1.3"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "aiff", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+tempfile = "3"
+thiserror = "2"
+walkdir = "2"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+
+# Audio code is too slow to test without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
+[profile.dev.package.zofio-audio]
+opt-level = 1

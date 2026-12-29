@@ -1,0 +1,292 @@
+//! The songs, settings and favorites, and scanning for new songs.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use tauri::{AppHandle, Manager};
+use zofio_core::ipc::{LibraryState, Notice, StartState, events};
+use zofio_core::{Favorites, Settings, Track, TrackKey};
+use zofio_library::{Problem, Store, StoreError, scan};
+
+use crate::playback;
+
+pub struct Library {
+    artwork_folder: PathBuf,
+    /// Scanned along with the folders the user has added.
+    main_folder: Option<PathBuf>,
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    store: Store,
+    tracks: Vec<Track>,
+    settings: Settings,
+    favorites: Favorites,
+    scan: ScanStatus,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScanStatus {
+    Idle,
+    Running,
+    /// Something changed during a scan, so another must follow.
+    RunAgain,
+}
+
+impl Library {
+    pub fn open(
+        data_folder: &Path,
+        main_folder: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(data_folder)?;
+        let store = Store::open(&data_folder.join("zofio.db"))?;
+        Ok(Self {
+            artwork_folder: data_folder.join("artwork"),
+            main_folder,
+            inner: Mutex::new(Inner {
+                tracks: store.tracks()?,
+                settings: store.settings()?,
+                favorites: store.favorites()?,
+                scan: ScanStatus::Idle,
+                store,
+            }),
+        })
+    }
+
+    pub fn artwork_folder(&self) -> &Path {
+        &self.artwork_folder
+    }
+
+    pub fn start_state(&self) -> StartState {
+        let inner = self.lock();
+        StartState {
+            library: self.state(&inner),
+            favorites: favorite_keys(&inner.favorites),
+            settings: inner.settings.clone(),
+            player: Default::default(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    /// The tracks for `keys` and the place of `keys[start]` among them. Tracks that have
+    /// disappeared are left out.
+    pub fn select(&self, keys: &[TrackKey], start: usize) -> Option<(Vec<Track>, usize)> {
+        let inner = self.lock();
+        let by_key: HashMap<TrackKey, &Track> = inner
+            .tracks
+            .iter()
+            .map(|track| (track.key(), track))
+            .collect();
+        let wanted = by_key.get(keys.get(start)?)?.key();
+        let tracks: Vec<Track> = keys
+            .iter()
+            .filter_map(|key| by_key.get(key).copied().cloned())
+            .collect();
+        let start = tracks.iter().position(|track| track.key() == wanted)?;
+        Some((tracks, start))
+    }
+
+    /// Returns all favorites afterwards.
+    pub fn toggle_favorite(&self, key: &TrackKey) -> Result<Vec<TrackKey>, StoreError> {
+        let mut inner = self.lock();
+        let known = inner.tracks.iter().chain(inner.favorites.tracks());
+        let Some(track) = known.into_iter().find(|track| track.key() == *key).cloned() else {
+            return Ok(favorite_keys(&inner.favorites));
+        };
+        let mut favorites = inner.favorites.clone();
+        favorites.toggle(&track);
+        inner.store.save_favorites(&favorites)?;
+        inner.favorites = favorites;
+        Ok(favorite_keys(&inner.favorites))
+    }
+
+    /// Returns the settings as saved, and whether different folders must be scanned.
+    pub fn save_settings(&self, settings: Settings) -> Result<(Settings, bool), StoreError> {
+        let settings = settings.normalized();
+        let mut inner = self.lock();
+        inner.store.save_settings(&settings)?;
+        let new_folders = settings.music_paths != inner.settings.music_paths;
+        inner.settings = settings.clone();
+        Ok((settings, new_folders))
+    }
+
+    fn state(&self, inner: &Inner) -> LibraryState {
+        LibraryState {
+            tracks: inner.tracks.clone(),
+            main_folder: self
+                .main_folder
+                .as_ref()
+                .map(|folder| folder.to_string_lossy().into_owned()),
+            scanning: inner.scan != ScanStatus::Idle,
+        }
+    }
+
+    /// Scans once and saves the result. Returns what the user should know about.
+    fn scan_once(&self) -> Result<Vec<Problem>, StoreError> {
+        let (known, folders) = {
+            let inner = self.lock();
+            let added = inner.settings.music_paths.iter().map(PathBuf::from);
+            let folders: Vec<PathBuf> = self.main_folder.clone().into_iter().chain(added).collect();
+            (inner.store.file_stamps()?, folders)
+        };
+        // Not locked here, so that the app can be used during a long scan.
+        let result = scan(&folders, &known, &self.artwork_folder, |_| {});
+        let mut inner = self.lock();
+        inner
+            .store
+            .update_tracks(&result.changed, &result.removed)?;
+        inner.tracks = inner.store.tracks()?;
+        // The user did not choose the main folder, so it may well not exist.
+        let is_expected = |problem: &Problem| Some(&problem.path) == self.main_folder.as_ref();
+        Ok(result
+            .problems
+            .into_iter()
+            .filter(|p| !is_expected(p))
+            .collect())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // Every change is saved first and then made in one step, so this stays usable.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn favorite_keys(favorites: &Favorites) -> Vec<TrackKey> {
+    favorites.tracks().iter().map(Track::key).collect()
+}
+
+/// Looks for new, changed and deleted songs in the background, then tells the window.
+pub fn rescan(app: &AppHandle) {
+    {
+        let library = app.state::<Library>();
+        let mut inner = library.lock();
+        if inner.scan != ScanStatus::Idle {
+            inner.scan = ScanStatus::RunAgain;
+            return;
+        }
+        inner.scan = ScanStatus::Running;
+        playback::send(app, events::LIBRARY, library.state(&inner));
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let library = app.state::<Library>();
+        loop {
+            let notice = match library.scan_once() {
+                Ok(problems) => describe(&problems),
+                Err(error) => Some(format!("The library could not be updated: {error}")),
+            };
+            if let Some(text) = notice {
+                let is_error = true;
+                playback::send(&app, events::NOTICE, Notice { text, is_error });
+            }
+            let mut inner = library.lock();
+            let again = inner.scan == ScanStatus::RunAgain;
+            inner.scan = if again {
+                ScanStatus::Running
+            } else {
+                ScanStatus::Idle
+            };
+            playback::send(&app, events::LIBRARY, library.state(&inner));
+            if !again {
+                return;
+            }
+        }
+    });
+}
+
+fn describe(problems: &[Problem]) -> Option<String> {
+    let first = problems.first()?.path.display();
+    Some(match problems.len() {
+        1 => format!("Could not read {first}"),
+        count => format!("Could not read {first} and {} more", count - 1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rig {
+        folder: tempfile::TempDir,
+        library: Library,
+    }
+
+    /// A library that has scanned a folder with songs of these names.
+    fn rig(songs: &[&str]) -> Rig {
+        let folder = tempfile::tempdir().expect("a folder");
+        let music = folder.path().join("Music");
+        std::fs::create_dir(&music).expect("created");
+        for song in songs {
+            std::fs::write(music.join(song), "not really music").expect("saved");
+        }
+        let library = Library::open(&folder.path().join("data"), Some(music)).expect("opened");
+        assert_eq!(library.scan_once().expect("scanned"), []);
+        Rig { folder, library }
+    }
+
+    fn keys(library: &Library) -> Vec<TrackKey> {
+        library.lock().tracks.iter().map(Track::key).collect()
+    }
+
+    #[test]
+    fn playing_skips_songs_that_have_disappeared() {
+        let Rig { library, .. } = rig(&["a.mp3", "b.mp3"]);
+        let [a, b] = [0, 1].map(|index| keys(&library)[index].clone());
+        let gone = TrackKey::from("file:/gone.mp3".to_owned());
+        let list = [gone, a, b.clone()];
+        let (tracks, start) = library.select(&list, 2).expect("found");
+        assert_eq!((tracks.len(), start), (2, 1));
+        assert_eq!(tracks[start].key(), b);
+        assert!(library.select(&list, 0).is_none());
+        assert!(library.select(&list, 9).is_none());
+        assert!(library.select(&[], 0).is_none());
+    }
+
+    #[test]
+    fn choices_and_songs_survive_a_restart() {
+        let Rig { folder, library } = rig(&["a.mp3"]);
+        let key = keys(&library).remove(0);
+        assert_eq!(
+            library.toggle_favorite(&key).expect("saved"),
+            std::slice::from_ref(&key)
+        );
+        let extra = folder.path().join("More");
+        std::fs::create_dir(&extra).expect("created");
+        std::fs::write(extra.join("c.mp3"), "x").expect("saved");
+        let settings = Settings {
+            accent_color: 0x12_34_56,
+            music_paths: vec![extra.to_string_lossy().into_owned()],
+            ..Settings::default()
+        };
+        let (_, new_folders) = library.save_settings(settings.clone()).expect("saved");
+        assert!(new_folders);
+        assert!(!library.save_settings(settings.clone()).expect("saved").1);
+        library.scan_once().expect("scanned");
+        drop(library);
+
+        let again = Library::open(&folder.path().join("data"), None).expect("opened");
+        let state = again.start_state();
+        assert_eq!(state.settings, settings);
+        assert_eq!(state.favorites, [key]);
+        assert_eq!(state.library.tracks.len(), 2);
+    }
+
+    #[test]
+    fn only_chosen_folders_are_reported_as_missing() {
+        let Rig { folder, library } = rig(&[]);
+        std::fs::remove_dir(folder.path().join("Music")).expect("removed");
+        assert_eq!(library.scan_once().expect("scanned"), []);
+        let missing = folder.path().join("USB").to_string_lossy().into_owned();
+        let settings = Settings {
+            music_paths: vec![missing.clone()],
+            ..Settings::default()
+        };
+        library.save_settings(settings).expect("saved");
+        let problems = library.scan_once().expect("scanned");
+        assert_eq!(
+            describe(&problems),
+            Some(format!("Could not read {missing}"))
+        );
+    }
+}

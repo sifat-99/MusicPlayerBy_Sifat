@@ -1,0 +1,22 @@
+[package]
+name = "zofio-audio"
+description = "ZOFIO's audio engine: decoding, gap-free playback, speed and pitch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+cpal.workspace = true
+rtrb.workspace = true
+rubato.workspace = true
+signalsmith-stretch.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+zofio-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
