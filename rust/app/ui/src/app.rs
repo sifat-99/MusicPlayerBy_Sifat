@@ -27,7 +27,9 @@ pub enum Page {
     Folders,
     Favorites,
     Settings,
-    Effects,
+    Effects {
+        from_player: bool,
+    },
     Folder(String),
     Artist(Option<String>),
     /// The album that contains this track.
@@ -54,11 +56,20 @@ pub struct App {
     /// In the order it plays.
     pub queue: RwSignal<Arc<Vec<QueueEntry>>>,
     pub version: RwSignal<String>,
+    pub is_phone: RwSignal<bool>,
     pub notice: RwSignal<Option<Notice>>,
     /// The open page, on top of the ones to go back to.
     pages: RwSignal<Vec<Page>>,
     pub player_open: RwSignal<bool>,
+    // Pages are rebuilt when they open, so what they have to remember is kept here.
     pub library_shows_albums: RwSignal<bool>,
+    pub home_search: RwSignal<String>,
+    pub songs_search: RwSignal<String>,
+    pub quick_picks_seed: RwSignal<u64>,
+}
+
+pub fn random_seed() -> u64 {
+    js_sys::Math::random().to_bits()
 }
 
 pub fn use_app() -> App {
@@ -90,10 +101,14 @@ impl App {
             playing: Memo::new(move |_| player.with(|now| now.status == PlayerStatus::Playing)),
             queue: RwSignal::new(Arc::default()),
             version: RwSignal::new(String::new()),
+            is_phone: RwSignal::new(false),
             notice: RwSignal::new(None),
             pages: RwSignal::new(vec![Page::Home]),
             player_open: RwSignal::new(false),
             library_shows_albums: RwSignal::new(false),
+            home_search: RwSignal::new(String::new()),
+            songs_search: RwSignal::new(String::new()),
+            quick_picks_seed: RwSignal::new(random_seed()),
         };
         bridge::listen(events::PLAYER, move |now: PlayerState| app.player.set(now));
         bridge::listen(events::LIBRARY, move |now: LibraryState| {
@@ -124,6 +139,10 @@ impl App {
             app.library.set(state.library);
             app.player.set(state.player);
             app.version.set(state.version);
+            app.is_phone.set(state.is_phone);
+            if state.is_phone {
+                bridge::on_back_button(move || app.go_back_or_leave());
+            }
             app.started.set(true);
         });
         app
@@ -238,6 +257,11 @@ impl App {
         self.request("rescan", NoArguments {}, |()| {});
     }
 
+    /// Shows the phone's question for permission to see its songs.
+    pub fn ask_for_songs(self) {
+        self.request("ask_for_songs", NoArguments {}, |()| {});
+    }
+
     pub fn open_project_page(self) {
         self.request("open_project_page", NoArguments {}, |()| {});
     }
@@ -273,9 +297,20 @@ impl App {
         self.player_open.set(false);
     }
 
-    /// Opens a page that has a way back.
+    /// Opens a page that has a way back. A double tap opens it once.
     pub fn open(self, page: Page) {
-        self.pages.update(|pages| pages.push(page));
+        if self
+            .pages
+            .with_untracked(|pages| pages.last() != Some(&page))
+        {
+            self.pages.update(|pages| pages.push(page));
+        }
+    }
+
+    /// Goes from the player to speed and pitch. Going back opens the player again.
+    pub fn open_effects(self) {
+        self.open(Page::Effects { from_player: true });
+        self.player_open.set(false);
     }
 
     pub fn can_go_back(self) -> bool {
@@ -283,11 +318,38 @@ impl App {
     }
 
     pub fn go_back(self) {
-        self.pages.update(|pages| {
-            if pages.len() > 1 {
-                pages.pop();
+        if self.pages.with_untracked(|pages| pages.len() < 2) {
+            return;
+        }
+        let left = self.pages.try_update(Vec::pop).flatten();
+        let has_song = self.current.with_untracked(Option::is_some);
+        if has_song && left == Some(Page::Effects { from_player: true }) {
+            self.player_open.set(true);
+        }
+    }
+
+    /// What people expect from a phone's Back button: from the player to the page behind it,
+    /// from page to page, out of a search, to Home and then out of the app.
+    fn go_back_or_leave(self) {
+        if self.player_open.get_untracked() {
+            self.player_open.set(false);
+        } else if self.pages.with_untracked(|pages| pages.len() > 1) {
+            self.go_back();
+        } else {
+            let section = untrack(|| self.section());
+            let search = match section {
+                Page::Home => Some(self.home_search),
+                Page::Songs => Some(self.songs_search),
+                _ => None,
+            };
+            if let Some(search) = search.filter(|text| !text.read_untracked().is_empty()) {
+                search.set(String::new());
+            } else if section != Page::Home {
+                self.show_section(Page::Home);
+            } else {
+                self.request("leave", NoArguments {}, |()| {});
             }
-        });
+        }
     }
 
     fn show(self, notice: Notice) {

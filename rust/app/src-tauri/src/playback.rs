@@ -1,5 +1,6 @@
 //! Tells the window, and the system's media controls, what the player is doing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -7,8 +8,22 @@ use tauri::{AppHandle, Emitter, Manager};
 use zofio_audio::{Event, Player};
 use zofio_core::ipc::{Notice, PlayerState, PlayerStatus, events};
 
+#[cfg(target_os = "android")]
+use crate::android as system_controls;
+#[cfg(desktop)]
+use crate::media_keys as system_controls;
+
 /// How often the position is sent while playing.
 const POSITION_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Phones hide the window while music plays. Then nobody can see the position, and sending
+/// it would only use up the battery.
+static IS_WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+pub fn set_window_hidden(hidden: bool) {
+    IS_WINDOW_HIDDEN.store(hidden, Ordering::Relaxed);
+}
 
 pub fn state(player: &Player) -> PlayerState {
     let now = player.snapshot();
@@ -31,7 +46,7 @@ pub fn state(player: &Player) -> PlayerState {
 pub fn report(app: AppHandle, player_events: Receiver<Event>) {
     std::thread::spawn(move || {
         // Where playback should be, to notice when the user has moved it.
-        #[cfg(desktop)]
+        #[cfg(not(target_os = "ios"))]
         let mut last = (std::time::Instant::now(), PlayerState::default());
         loop {
             let error = match player_events.recv_timeout(POSITION_INTERVAL) {
@@ -42,14 +57,15 @@ pub fn report(app: AppHandle, player_events: Receiver<Event>) {
                 Ok(Event::Changed | Event::QueueEnded) => None,
                 Err(RecvTimeoutError::Timeout) => {
                     let now = state(&app.state::<Player>());
-                    #[cfg(desktop)]
+                    #[cfg(not(target_os = "ios"))]
                     if was_moved(&last, &now) {
-                        crate::media_keys::update(&app, &now);
+                        system_controls::update(&app, &now);
                         last = (std::time::Instant::now(), now.clone());
                         send(&app, events::PLAYER, now);
                         continue;
                     }
-                    if now.status == PlayerStatus::Playing {
+                    let is_hidden = IS_WINDOW_HIDDEN.load(Ordering::Relaxed);
+                    if now.status == PlayerStatus::Playing && !is_hidden {
                         send(&app, events::PLAYER, now);
                     }
                     continue;
@@ -61,9 +77,9 @@ pub fn report(app: AppHandle, player_events: Receiver<Event>) {
                 send(&app, events::NOTICE, Notice { text, is_error });
             }
             let now = state(&app.state::<Player>());
-            #[cfg(desktop)]
+            #[cfg(not(target_os = "ios"))]
             {
-                crate::media_keys::update(&app, &now);
+                system_controls::update(&app, &now);
                 last = (std::time::Instant::now(), now.clone());
             }
             send(&app, events::PLAYER, now);
@@ -72,7 +88,7 @@ pub fn report(app: AppHandle, player_events: Receiver<Event>) {
 }
 
 /// The system counts the time itself, so it must be told about jumps.
-#[cfg(desktop)]
+#[cfg(not(target_os = "ios"))]
 fn was_moved((since, then): &(std::time::Instant, PlayerState), now: &PlayerState) -> bool {
     let passed = match then.status {
         PlayerStatus::Playing => since.elapsed().as_millis() as f64 * then.speed,

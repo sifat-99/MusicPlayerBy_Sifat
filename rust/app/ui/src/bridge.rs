@@ -54,6 +54,15 @@ pub fn listen<T: DeserializeOwned>(event: &str, handle: impl Fn(T) + 'static) {
     callback.forget();
 }
 
+/// Calls `handle` when the phone's Back button is pressed, instead of leaving the app.
+pub fn on_back_button(handle: impl Fn() + 'static) {
+    let callback = Closure::<dyn Fn()>::new(handle);
+    if let Ok(listen) = tauri("app", "onBackButtonPress") {
+        let _ = listen.call1(&JsValue::NULL, callback.as_ref());
+    }
+    callback.forget();
+}
+
 /// The address of a saved picture. It differs between systems, so Tauri makes it.
 pub fn artwork_address(file: &str) -> Option<String> {
     tauri("core", "convertFileSrc")

@@ -1,0 +1,8 @@
+<resources>
+    <!-- The app is always dark, also while it starts. -->
+    <style name="Theme.zofio_app" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:navigationBarColor">@color/background</item>
+    </style>
+</resources>

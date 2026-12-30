@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use tauri::{AppHandle, Manager};
 use zofio_core::ipc::{LibraryState, Notice, StartState, events};
 use zofio_core::{Favorites, Settings, Track, TrackKey};
-use zofio_library::{Problem, Store, StoreError, scan};
+use zofio_library::{Problem, Scan, Store, StoreError};
 
 use crate::playback;
 
@@ -24,6 +24,7 @@ struct Inner {
     settings: Settings,
     favorites: Favorites,
     scan: ScanStatus,
+    needs_permission: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -49,6 +50,7 @@ impl Library {
                 settings: store.settings()?,
                 favorites: store.favorites()?,
                 scan: ScanStatus::Idle,
+                needs_permission: false,
                 store,
             }),
         })
@@ -66,6 +68,7 @@ impl Library {
             settings: inner.settings.clone(),
             player: Default::default(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            is_phone: cfg!(mobile),
         }
     }
 
@@ -119,10 +122,12 @@ impl Library {
                 .as_ref()
                 .map(|folder| folder.to_string_lossy().into_owned()),
             scanning: inner.scan != ScanStatus::Idle,
+            needs_permission: inner.needs_permission,
         }
     }
 
-    /// Scans once and saves the result. Returns what the user should know about.
+    /// Looks through the folders once. Returns what the user should know about.
+    #[cfg(not(target_os = "android"))]
     fn scan_once(&self) -> Result<Vec<Problem>, StoreError> {
         let (known, folders) = {
             let inner = self.lock();
@@ -131,7 +136,40 @@ impl Library {
             (inner.store.file_stamps()?, folders)
         };
         // Not locked here, so that the app can be used during a long scan.
-        let result = scan(&folders, &known, &self.artwork_folder, |_| {});
+        self.save(zofio_library::scan(
+            &folders,
+            &known,
+            &self.artwork_folder,
+            |_| {},
+        ))
+    }
+
+    /// Looks through the phone's songs once. `None` means that they cannot be seen, and
+    /// changes nothing.
+    #[cfg(target_os = "android")]
+    fn scan_phone(&self, songs: Option<Vec<PathBuf>>) -> Result<Vec<Problem>, StoreError> {
+        let known = {
+            let mut inner = self.lock();
+            inner.needs_permission = songs.is_none();
+            inner.store.file_stamps()?
+        };
+        let Some(songs) = songs else {
+            return Ok(Vec::new());
+        };
+        self.save(zofio_library::scan_files(
+            &songs,
+            &known,
+            &self.artwork_folder,
+            |_| {},
+        ))
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn needs_permission(&self) -> bool {
+        self.lock().needs_permission
+    }
+
+    fn save(&self, result: Scan) -> Result<Vec<Problem>, StoreError> {
         let mut inner = self.lock();
         inner
             .store
@@ -172,7 +210,7 @@ pub fn rescan(app: &AppHandle) {
     std::thread::spawn(move || {
         let library = app.state::<Library>();
         loop {
-            let notice = match library.scan_once() {
+            let notice = match scan(&app, &library) {
                 Ok(problems) => describe(&problems),
                 Err(error) => Some(format!("The library could not be updated: {error}")),
             };
@@ -193,6 +231,19 @@ pub fn rescan(app: &AppHandle) {
             }
         }
     });
+}
+
+type ScanResult = Result<Vec<Problem>, Box<dyn std::error::Error>>;
+
+#[cfg(not(target_os = "android"))]
+fn scan(_: &AppHandle, library: &Library) -> ScanResult {
+    Ok(library.scan_once()?)
+}
+
+#[cfg(target_os = "android")]
+fn scan(app: &AppHandle, library: &Library) -> ScanResult {
+    let songs = app.state::<tauri_plugin_zofio_mobile::Mobile>().songs()?;
+    Ok(library.scan_phone(songs)?)
 }
 
 fn describe(problems: &[Problem]) -> Option<String> {

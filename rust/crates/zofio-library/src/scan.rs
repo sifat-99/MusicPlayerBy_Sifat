@@ -14,7 +14,7 @@ use crate::{FileStamp, IndexedTrack};
 
 /// Every type that the audio engine can play.
 const EXTENSIONS: &[&str] = &[
-    "aac", "aif", "aiff", "flac", "m4a", "m4b", "mp3", "mp4", "oga", "ogg", "wav",
+    "aac", "aif", "aiff", "flac", "m4a", "m4b", "mp3", "mp4", "oga", "ogg", "opus", "wav",
 ];
 
 /// What changed since the last scan. Pass it to [`crate::Store::update_tracks`].
@@ -44,16 +44,15 @@ pub fn scan(
     folders: &[PathBuf],
     known: &HashMap<TrackKey, FileStamp>,
     artwork_folder: &Path,
-    mut progress: impl FnMut(usize),
+    progress: impl FnMut(usize),
 ) -> Scan {
-    let mut result = Scan::default();
-    let mut seen: HashSet<TrackKey> = HashSet::new();
+    let mut scanner = Scanner::new(known, artwork_folder, progress);
     for folder in folders {
         // Real paths give each file one identity, however it was reached.
         let root = match fs::canonicalize(folder) {
             Ok(root) => root,
             Err(error) => {
-                result.add_problem(folder, &error);
+                scanner.result.add_problem(folder, &error);
                 continue;
             }
         };
@@ -62,56 +61,104 @@ pub fn scan(
             .into_iter()
             .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry));
         for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
+            match entry {
+                Ok(entry) if entry.file_type().is_file() => scanner.add(entry.path()),
+                Ok(_) => {}
                 Err(error) => {
                     let path = error.path().unwrap_or(folder).to_owned();
-                    result.add_problem(&path, &error);
-                    continue;
+                    scanner.result.add_problem(&path, &error);
                 }
-            };
-            if !entry.file_type().is_file() || !is_song(entry.path()) {
-                continue;
-            }
-            match read_entry(&entry) {
-                Ok((path, stamp)) => {
-                    let track = Track::new(Source::File { path: path.clone() }, "");
-                    let key = track.key();
-                    if !seen.insert(key.clone()) {
-                        continue;
-                    }
-                    if known.get(&key) == Some(&stamp) {
-                        result.unchanged += 1;
-                    } else {
-                        let track = read_tags(track, Path::new(&path), artwork_folder);
-                        result.changed.push(IndexedTrack {
-                            track,
-                            stamp: Some(stamp),
-                        });
-                    }
-                    progress(seen.len());
-                }
-                Err(error) => result.add_problem(entry.path(), &error),
             }
         }
     }
-    result.removed = known
-        .keys()
-        .filter(|key| !seen.contains(*key))
-        .filter(|key| {
-            let path = key.as_str().strip_prefix("file:").map(Path::new);
-            // Only files are found by scanning, so leave everything else alone.
-            path.is_some_and(|path| {
-                !result
-                    .problems
-                    .iter()
-                    .any(|problem| path.starts_with(&problem.path))
+    scanner.finish()
+}
+
+/// Like [`scan`], for systems that already know where all songs are, such as phones. Their
+/// list can be behind, so files that are gone are not a problem.
+pub fn scan_files(
+    files: &[PathBuf],
+    known: &HashMap<TrackKey, FileStamp>,
+    artwork_folder: &Path,
+    progress: impl FnMut(usize),
+) -> Scan {
+    let mut scanner = Scanner::new(known, artwork_folder, progress);
+    for file in files.iter().filter(|file| file.exists()) {
+        scanner.add(file);
+    }
+    scanner.finish()
+}
+
+struct Scanner<'a, F> {
+    known: &'a HashMap<TrackKey, FileStamp>,
+    artwork_folder: &'a Path,
+    progress: F,
+    seen: HashSet<TrackKey>,
+    result: Scan,
+}
+
+impl<'a, F: FnMut(usize)> Scanner<'a, F> {
+    fn new(known: &'a HashMap<TrackKey, FileStamp>, artwork_folder: &'a Path, progress: F) -> Self {
+        Self {
+            known,
+            artwork_folder,
+            progress,
+            seen: HashSet::new(),
+            result: Scan::default(),
+        }
+    }
+
+    /// Ignores files that are not songs.
+    fn add(&mut self, file: &Path) {
+        if !is_song(file) {
+            return;
+        }
+        let (path, stamp) = match identify(file) {
+            Ok(found) => found,
+            Err(error) => return self.result.add_problem(file, &error),
+        };
+        let track = Track::new(Source::File { path: path.clone() }, "");
+        let key = track.key();
+        if !self.seen.insert(key.clone()) {
+            return;
+        }
+        if self.known.get(&key) == Some(&stamp) {
+            self.result.unchanged += 1;
+        } else {
+            let track = read_tags(track, Path::new(&path), self.artwork_folder);
+            self.result.changed.push(IndexedTrack {
+                track,
+                stamp: Some(stamp),
+            });
+        }
+        (self.progress)(self.seen.len());
+    }
+
+    fn finish(self) -> Scan {
+        let Self {
+            known,
+            seen,
+            mut result,
+            ..
+        } = self;
+        result.removed = known
+            .keys()
+            .filter(|key| !seen.contains(*key))
+            .filter(|key| {
+                let path = key.as_str().strip_prefix("file:").map(Path::new);
+                // Only files are found by scanning, so leave everything else alone.
+                path.is_some_and(|path| {
+                    !result
+                        .problems
+                        .iter()
+                        .any(|problem| path.starts_with(&problem.path))
+                })
             })
-        })
-        .cloned()
-        .collect();
-    result.removed.sort_unstable();
-    result
+            .cloned()
+            .collect();
+        result.removed.sort_unstable();
+        result
+    }
 }
 
 impl Scan {
@@ -134,12 +181,15 @@ fn is_song(path: &Path) -> bool {
         .is_some_and(|extension| EXTENSIONS.iter().any(|e| e.eq_ignore_ascii_case(extension)))
 }
 
-fn read_entry(entry: &DirEntry) -> io::Result<(String, FileStamp)> {
-    let path = fs::canonicalize(entry.path())?
+/// The file's one true path, and its stamp.
+fn identify(file: &Path) -> io::Result<(String, FileStamp)> {
+    let path = fs::canonicalize(file)?;
+    let stamp = stamp(&fs::metadata(&path)?)?;
+    let path = path
         .into_os_string()
         .into_string()
         .map_err(|_| io::Error::other("the file name is not valid text"))?;
-    Ok((path, stamp(&entry.metadata()?)?))
+    Ok((path, stamp))
 }
 
 fn stamp(metadata: &Metadata) -> io::Result<FileStamp> {

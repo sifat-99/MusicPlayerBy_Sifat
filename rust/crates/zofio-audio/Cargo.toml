@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 cpal.workspace = true
+ropus.workspace = true
 rtrb.workspace = true
 rubato.workspace = true
 signalsmith-stretch.workspace = true

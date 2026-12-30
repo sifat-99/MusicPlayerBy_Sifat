@@ -132,10 +132,15 @@ pub fn NoSongs() -> impl IntoView {
     let app = use_app();
     let text = move || {
         app.library.with(|library| {
-            if library.scanning {
+            if library.needs_permission {
+                "To list your songs, ZOFIO needs to see the music on this phone.".to_owned()
+            } else if library.scanning {
                 "Looking for songs…".to_owned()
             } else if !library.tracks.is_empty() {
                 "Your settings hide every song. Check the minimum length and hidden folders."
+                    .to_owned()
+            } else if app.is_phone.get() {
+                "No songs yet. Music that you copy or download to this phone appears here."
                     .to_owned()
             } else if let Some(folder) = &library.main_folder {
                 format!("No songs yet. ZOFIO looks in {folder}, and in any folder you add.")
@@ -149,11 +154,29 @@ pub fn NoSongs() -> impl IntoView {
             <div class="empty">
                 <Glyph icon=Icon::Note />
                 <p>{text}</p>
-                <button class="button" on:click=move |_| app.add_folder()>
-                    <Glyph icon=Icon::Add />
-                    "Add folder"
-                </button>
+                <AddSongs />
             </div>
+        </Show>
+    }
+}
+
+/// The button that gives the app more songs. Phones only need permission, once.
+#[component]
+pub fn AddSongs() -> impl IntoView {
+    let app = use_app();
+    let needs_permission = move || app.library.with(|library| library.needs_permission);
+    view! {
+        <Show when=move || !app.is_phone.get()>
+            <button class="button" on:click=move |_| app.add_folder()>
+                <Glyph icon=Icon::Add />
+                "Add folder"
+            </button>
+        </Show>
+        <Show when=needs_permission>
+            <button class="button" on:click=move |_| app.ask_for_songs()>
+                <Glyph icon=Icon::Note />
+                "Allow access to music"
+            </button>
         </Show>
     }
 }

@@ -31,8 +31,16 @@ souvlaki = "0.9"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-zofio-mobile.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# As in the workspace, but only "deny": phones start the app through unsafe code that Tauri
+# generates.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"

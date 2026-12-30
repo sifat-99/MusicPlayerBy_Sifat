@@ -5,6 +5,7 @@
 //! and fills a buffer that the sound device empties ([`output`]).
 
 mod mp4;
+mod opus;
 pub mod output;
 mod player;
 mod reader;

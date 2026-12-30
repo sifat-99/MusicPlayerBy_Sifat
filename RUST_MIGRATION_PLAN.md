@@ -95,7 +95,7 @@ Rules that prevent today's bugs:
 
 | Flutter package | Rust replacement | Note |
 |---|---|---|
-| `just_audio` | `symphonia` + `cpal` | Symphonia has no Opus feature; see risks |
+| `just_audio` | `symphonia` + `cpal`, and `ropus` for Opus | Symphonia opens Opus files but cannot decode them |
 | speed/pitch | `signalsmith-stretch` | Wraps a C++ library |
 | `just_audio_background` | Kotlin media service; `souvlaki` on desktop | |
 | `on_audio_query` | Kotlin MediaStore query; `lofty` + folder scan on desktop | `lofty` supplies the missing tags and durations |
@@ -163,7 +163,7 @@ Player state machine, speed/pitch, scan, tags, artwork cache.
 
 | Checked | Result |
 |---|---|
-| Decoding and seeking, against a known tone | Exact position and length in MP3, M4A, FLAC, OGG and WAV |
+| Decoding and seeking, against a known tone | Exact position and length in MP3, M4A, FLAC, OGG, Opus and WAV |
 | Joining two tracks | No gap or overlap, also when converted to 48 or 96 kHz |
 | Speed and pitch, 0.5x to 2x | Right length, right note, position stays in step |
 | Lost sound device, damaged or missing files, pausing, shuffle | Tested with a simulated device |
@@ -180,12 +180,13 @@ Choices made here:
 - A track that breaks off or cannot be opened is skipped and reported, never skipped silently.
 - Songs on an unplugged drive or in an unreadable folder stay in the library.
 - At the end of the queue the player pauses at the start of the last song.
+- "Previous" skips a broken song backwards, not forwards again.
 
 Known limits:
 
 - **HE-AAC** (common in low-bitrate M4A and radio recordings) plays without its highest frequencies.
 - An **M4A that was cut short**, such as a broken download, does not play. A cut MP3 or FLAC plays up to the cut.
-- **`.opus` and `.webm`** files are not listed yet; see risks.
+- **`.webm`** files are not listed. `.opus` files were added in Phase 5.
 
 ### Phase 3: UI and offline macOS app (L) - built 2026-12-30
 
@@ -213,7 +214,7 @@ Choices made here:
 Still open:
 
 - The Mac app is signed locally, not by an Apple developer account. Another Mac blocks it until the owner allows it under System Settings > Privacy & Security.
-- Choosing folders is not available on phones yet (Phases 5 and 6).
+- Choosing folders is not available on phones. Android lists the phone's music itself (Phase 5); iPhones need their own way (Phase 6).
 
 ### Phase 4: Windows and Linux (M)
 
@@ -221,11 +222,60 @@ The Mac app's code, built and tried on both systems: installer (EXE), `.deb` and
 
 **Done when:** both installers work on a clean machine, and the offline features pass the same checks as on the Mac.
 
-### Phase 5: Android, offline (L)
+Built on GitHub on 2026-12-30 by `.github/workflows/rust-packages.yml`, for 64-bit Intel and AMD computers. All tests pass there on Windows and Linux too, but **nobody has started the app on either system yet**.
+
+| File | Size |
+|---|---|
+| Windows installer (`.exe`) | 4.1 MB |
+| Linux `.deb` | 8.0 MB |
+| Linux AppImage, which brings its own web view | 82 MB |
+
+The Windows installer is not signed, so Windows warns before running it.
+
+### Phase 5: Android, offline (L) - in progress
 
 Kotlin plugin: media service, audio focus, headset and Bluetooth buttons, pause on unplug, MediaStore, permissions. Phone layout and back button. Import of old settings.
 
 **Done when:** it passes the checklist on Android 10, 13 and the current version, and upgrading from v2.0.0 keeps favorites and settings.
+
+What there is, in a 15 MB APK for 64-bit ARM phones:
+
+- `rust/plugins/tauri-plugin-zofio-mobile`: background playback, notification and lock-screen controls, headset buttons, pausing for calls and unplugged headphones, the list of the phone's songs, and the question for permission to see them.
+- `rust/app/src-tauri/gen/android`: the Android project, made by Tauri and then adapted: dark from the start, ZOFIO's icon.
+- The Back button closes the player, then goes back page by page, clears a search, goes to Home, then leaves the app while music plays on.
+- **Opus**, because most music on the first test phone was `.opus`.
+
+Tried on 2026-12-30 on one phone with Android 17, with the volume at 0:
+
+| Checked | Result |
+|---|---|
+| Starting | 0.4 s; the layout stays clear of the status bar and the gesture bar |
+| Finding songs | All 123 on the phone, with the covers they have; new files appear by themselves |
+| Playing Opus with the screen off, 20 s | Moves on to the next song by itself; about 7% of one processor core |
+| Play, pause, next and previous from the lock screen | Work |
+| Jumping within a song, by tapping and by dragging | Work |
+| A real phone call | Pauses, and goes on from the same second afterwards |
+| Back button, leaving the app and returning | Work; music plays on |
+| Killing the app and starting it again | Favorites and settings are kept. Speed goes back to normal, as in the Flutter app |
+| Removing the app from the recent apps, while paused | Playback, notification and process are gone |
+
+| Opus decoder compared with Apple's, on a Mac | Result |
+|---|---|
+| 10 recordings, from 8 kbit/s speech to 160 kbit/s stereo | Speech up to 16 kbit/s is identical; the rest differs by at most 0.25% of full volume |
+| Speed | 150 times real time or more |
+| 200,000 damaged packets | No crash |
+
+Not checked yet: 30 minutes of playback with the screen off (the owner will try this), the notification's own buttons and position bar, unplugging headphones, and Android 8 to 16.
+
+To build it, from `rust/app/src-tauri/`: `cargo tauri android build --apk --target aarch64`. It needs JDK 17, the Android SDK and NDK (no Android Studio), with `JAVA_HOME`, `ANDROID_HOME` and `NDK_HOME` set.
+
+Choices made here:
+
+- **Android 8 or newer**, because the sound system the player uses (AAudio) begins there.
+- Test APKs are signed with a key that differs on every computer. To replace one by an APK from elsewhere, uninstall it first.
+- Swiping the app away stops the music. After 10 minutes on pause the notification goes away.
+
+Still open: the rest of the checklist, the import of old settings and favorites, and signing with ZOFIO's own key.
 
 ### Phase 6: iPhone, offline (L)
 
@@ -267,7 +317,7 @@ The existing `main.yml` builds and publishes a Flutter release on every push to 
 | Android stops playback in background | High | Phase 0 test; ExoPlayer fallback |
 | YouTube blocks direct streams | **Happened** | Direct streaming dropped; offline never depends on it |
 | YouTube's terms restrict unofficial streaming and downloading | High for store release | Already true today; Google Play may reject it. Keep online features separable |
-| Opus/WebM not decoded by Symphonia | Medium | Add a libopus decoder for local `.opus` files |
+| Opus not decoded by Symphonia | **Solved** | `ropus`, a Rust version of the original decoder. `.webm` files are still left out |
 | HE-AAC songs lose their highest frequencies | Medium | Compare with the phone's own decoder in Phase 5 |
 | The speed/pitch library is C++ and must be built for Android | Medium | Try it as part of the Phase 0 Android test |
 | WebView performance on cheap phones | Medium | Virtualised lists; reduced-effects option |

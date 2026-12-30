@@ -1,6 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ZOFIO",
+  "version": "3.0.0-dev",
   "identifier": "com.sifat.dev.zofio",
   "build": {
     "beforeBuildCommand": { "script": "trunk build --release --offline", "cwd": "../ui" },
@@ -28,6 +29,8 @@
   "bundle": {
     "active": true,
     "category": "Music",
+    "shortDescription": "Music player",
+    "longDescription": "Plays the music on your device, without the internet.",
     "copyright": "Copyright © 2025 Sifat",
     "icon": [
       "icons/32x32.png",
@@ -37,6 +40,8 @@
       "icons/icon.ico"
     ],
     "targets": ["app", "dmg", "nsis", "deb", "appimage"],
-    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" }
+    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" },
+    "linux": { "deb": { "depends": ["libasound2", "libdbus-1-3"] } },
+    "android": { "minSdkVersion": 26 }
   }
 }

@@ -3,5 +3,9 @@
   "identifier": "main",
   "description": "What the window may do. The app's own commands are always allowed.",
   "windows": ["main"],
-  "permissions": ["core:event:default"]
+  "permissions": [
+    "core:event:default",
+    "core:app:allow-register-listener",
+    "core:app:allow-remove-listener"
+  ]
 }

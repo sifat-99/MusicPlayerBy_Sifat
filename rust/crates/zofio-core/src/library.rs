@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::{Settings, Track, folder};
 
@@ -160,9 +161,16 @@ pub fn by_album<'a>(tracks: &[&'a Track]) -> Vec<Album<'a>> {
 }
 
 /// Up to `count` different tracks in random order.
+///
+/// Each track draws its own place, so the same seed gives the same picks when other tracks
+/// come and go.
 pub fn quick_picks<'a>(tracks: &[&'a Track], count: usize, seed: u64) -> Vec<&'a Track> {
     let mut picks = tracks.to_vec();
-    fastrand::Rng::with_seed(seed).shuffle(&mut picks);
+    picks.sort_by_cached_key(|track| {
+        let mut hasher = DefaultHasher::new();
+        (seed, track.key()).hash(&mut hasher);
+        hasher.finish()
+    });
     picks.truncate(count);
     picks
 }

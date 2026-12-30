@@ -5,7 +5,7 @@ use std::sync::Arc;
 use leptos::prelude::*;
 use zofio_core::{Artwork, Track, TrackKey, folder, library};
 
-use crate::app::{App, Page, Songs, use_app};
+use crate::app::{App, Page, Songs, random_seed, use_app};
 use crate::icon::{Glyph, Icon, IconButton};
 use crate::parts::{
     Empty, Header, NoSongs, Picture, SearchBox, SongList, UNKNOWN_ARTIST, artist_name, count,
@@ -40,7 +40,7 @@ fn has_songs(app: App) -> Memo<bool> {
 #[component]
 pub fn HomePage() -> impl IntoView {
     let app = use_app();
-    let query = RwSignal::new(String::new());
+    let query = app.home_search;
     let is_searching = Memo::new(move |_| query.with(|query| !query.trim().is_empty()));
     let results = Memo::new(move |_| app.songs.with(|songs| found(songs, &query.read())));
     let any = has_songs(app);
@@ -82,7 +82,7 @@ pub fn HomePage() -> impl IntoView {
 #[component]
 fn QuickPicks() -> impl IntoView {
     let app = use_app();
-    let seed = RwSignal::new(js_sys::Math::random().to_bits());
+    let seed = app.quick_picks_seed;
     let picks = Memo::new(move |_| {
         app.songs.with(|songs| {
             select(songs, |songs| {
@@ -101,7 +101,7 @@ fn QuickPicks() -> impl IntoView {
                 <IconButton
                     icon=Icon::Refresh
                     label="Other picks"
-                    on_press=move || seed.set(js_sys::Math::random().to_bits())
+                    on_press=move || seed.set(random_seed())
                 />
             </div>
             <div class="grid">
@@ -157,7 +157,7 @@ fn Card(
 #[component]
 pub fn SongsPage() -> impl IntoView {
     let app = use_app();
-    let query = RwSignal::new(String::new());
+    let query = app.songs_search;
     let results = Memo::new(move |_| app.songs.with(|songs| found(songs, &query.read())));
     let any = has_songs(app);
     view! {

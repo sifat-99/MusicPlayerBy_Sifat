@@ -1,5 +1,7 @@
 //! ZOFIO's app. The window ([`zofio-ui`]) draws; everything else happens here.
 
+#[cfg(target_os = "android")]
+mod android;
 mod artwork;
 mod commands;
 mod library;
@@ -16,6 +18,7 @@ use crate::library::Library;
 
 /// Starts the app and returns when it closes.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg_attr(mobile, allow(unsafe_code))]
 pub fn run() {
     let builder = tauri::Builder::default();
     // Must come first: a second copy of the app only brings the first one forward.
@@ -28,6 +31,8 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_dialog::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_zofio_mobile::init());
     let result = builder
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("artwork", artwork::respond)
@@ -40,6 +45,8 @@ pub fn run() {
             commands::save_settings,
             commands::rescan,
             commands::pick_folder,
+            commands::ask_for_songs,
+            commands::leave,
             commands::open_project_page,
         ])
         .setup(setup)
@@ -52,13 +59,28 @@ pub fn run() {
 
 fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let paths = app.path();
-    let library = Library::open(&paths.app_data_dir()?, paths.audio_dir().ok())?;
+    // Phones list the songs in all of their folders themselves.
+    let main_folder = paths.audio_dir().ok().filter(|_| cfg!(desktop));
+    let library = Library::open(&paths.app_data_dir()?, main_folder)?;
     let (player, events) = Player::new();
     app.manage(library);
     app.manage(player);
     #[cfg(desktop)]
     media_keys::connect(app.handle());
+    #[cfg(target_os = "android")]
+    android::connect(app.handle())?;
     playback::report(app.handle().clone(), events);
     library::rescan(app.handle());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Android only knows the version in Tauri's settings, everything else the crate's.
+    #[test]
+    fn both_places_name_the_same_version() {
+        let settings = include_str!("../tauri.conf.json");
+        let version = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(settings.contains(&version));
+    }
 }

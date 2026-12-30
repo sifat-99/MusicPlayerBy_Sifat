@@ -80,3 +80,47 @@ jobs:
           name: zofio-${{ matrix.name }}
           path: ${{ matrix.files }}
           if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    env:
+      TARGETS: aarch64 armv7
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-linux-android armv7-linux-androideabi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: |
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          sudo apt-get update && sudo apt-get install -y libclang-dev
+      # Trunk needs exactly the wasm-bindgen version that the screens are built with.
+      - id: versions
+        run: |
+          version=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          echo "wasm_bindgen=$version" >> "$GITHUB_OUTPUT"
+      - id: tools
+        uses: actions/cache@v4
+        with:
+          path: rust/target/tools
+          key: tools-ubuntu-latest-${{ env.TAURI_CLI }}-${{ env.TRUNK }}-${{ steps.versions.outputs.wasm_bindgen }}
+      - if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cargo install --root target/tools --locked tauri-cli --version "$TAURI_CLI"
+          cargo install --root target/tools --locked trunk --version "$TRUNK"
+          cargo install --root target/tools --locked wasm-bindgen-cli --version "${{ steps.versions.outputs.wasm_bindgen }}"
+      - run: echo "$GITHUB_WORKSPACE/rust/target/tools/bin" >> "$GITHUB_PATH"
+      # Signed with a key made for this run, so it is only good for trying the app.
+      - working-directory: rust/app/src-tauri
+        run: cargo tauri android build --ci --apk --target $TARGETS -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zofio-android
+          path: rust/app/src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk
+          if-no-files-found: error

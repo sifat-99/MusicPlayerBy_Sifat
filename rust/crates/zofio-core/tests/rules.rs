@@ -452,3 +452,21 @@ fn quick_picks_are_different_songs() {
     assert_eq!(picks.len(), 10);
     assert_eq!(quick_picks(&all[..3], 10, 1).len(), 3);
 }
+
+#[test]
+fn quick_picks_stay_when_other_songs_come_and_go() {
+    let tracks = numbered(30);
+    let all: Vec<&Track> = tracks.iter().collect();
+    let picks = titles(quick_picks(&all, 10, 1));
+    let is_pick = |track: &&Track| picks.contains(&track.title.as_str());
+    let (mut fewer, others): (Vec<&Track>, Vec<&Track>) = all.iter().partition(|t| is_pick(t));
+    fewer.extend(&others[5..]);
+    assert_eq!(titles(quick_picks(&fewer, 10, 1)), picks);
+    // When a pick itself goes, the rest keep their order.
+    let without: Vec<&Track> = all
+        .iter()
+        .copied()
+        .filter(|t| t.title != picks[0])
+        .collect();
+    assert_eq!(titles(quick_picks(&without, 9, 1)), picks[1..]);
+}

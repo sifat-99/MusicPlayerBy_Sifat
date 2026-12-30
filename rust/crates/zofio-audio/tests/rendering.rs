@@ -13,8 +13,22 @@ use zofio_audio::{Renderer, TimePoint, TrackReader};
 const LOSSY: f32 = 0.02;
 const LOSSLESS: f32 = 0.0001;
 
-/// Each format's two halves of the tone, and how closely they must match it.
-fn formats() -> Vec<(&'static str, [PathBuf; 2], f32)> {
+/// Two halves of the tone, and how closely they must match it.
+struct Format {
+    name: &'static str,
+    files: [PathBuf; 2],
+    rate: u32,
+    limit: f32,
+}
+
+impl Format {
+    /// Frames in each file, which lasts 1.5 seconds.
+    fn len(&self) -> usize {
+        self.rate as usize * 3 / 2
+    }
+}
+
+fn formats() -> Vec<Format> {
     let folder = std::env::temp_dir().join(format!("zofio-audio-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let wav = [folder.join("a.wav"), folder.join("b.wav")];
@@ -27,13 +41,21 @@ fn formats() -> Vec<(&'static str, [PathBuf; 2], f32)> {
         }
     }
     let pair = |extension: &str| ["a", "b"].map(|name| fixture(&format!("{name}.{extension}")));
-    vec![
-        ("wav", wav, LOSSLESS),
-        ("flac", pair("flac"), LOSSLESS),
-        ("mp3", pair("mp3"), LOSSY),
-        ("m4a", pair("m4a"), LOSSY),
-        ("ogg", pair("ogg"), LOSSY),
+    [
+        ("wav", wav, RATE, LOSSLESS),
+        ("flac", pair("flac"), RATE, LOSSLESS),
+        ("mp3", pair("mp3"), RATE, LOSSY),
+        ("m4a", pair("m4a"), RATE, LOSSY),
+        ("ogg", pair("ogg"), RATE, LOSSY),
+        ("opus", pair("opus"), 48_000, LOSSY),
     ]
+    .map(|(name, files, rate, limit)| Format {
+        name,
+        files,
+        rate,
+        limit,
+    })
+    .into()
 }
 
 fn read_all(reader: &mut TrackReader) -> Vec<f32> {
@@ -66,16 +88,18 @@ fn render(files: &[PathBuf], rate: u32, speed: f64, pitch: f64) -> (Vec<f32>, Ve
 
 #[test]
 fn every_format_decodes_to_the_exact_length_and_sound() {
-    for (name, files, limit) in formats() {
-        for (part, file) in files.iter().enumerate() {
+    for format in formats() {
+        let (name, rate, len) = (format.name, format.rate, format.len());
+        for (part, file) in format.files.iter().enumerate() {
             let mut reader = open(file);
+            assert_eq!(reader.sample_rate(), rate, "{name}");
             assert_eq!(reader.duration_secs(), Some(1.5), "{name}");
             let samples = read_all(&mut reader);
-            assert_eq!(samples.len() / 2, LEN, "{name} length");
+            assert_eq!(samples.len() / 2, len, "{name} length");
             // The very edges of a lossy file are not exact.
             let middle = &samples[2000..samples.len() - 2000];
-            let error = worst_error(middle, RATE, part * LEN + 1000);
-            assert!(error < limit, "{name} part {part}: off by {error}");
+            let error = worst_error(middle, rate, part * len + 1000);
+            assert!(error < format.limit, "{name} part {part}: off by {error}");
         }
     }
 }
@@ -88,22 +112,36 @@ fn apple_lossless_is_supported() {
 }
 
 #[test]
+fn an_opus_file_can_change_its_own_volume() {
+    let full = read_all(&mut open(&fixture("a.opus")));
+    let mut reader = open(&fixture("a.half-volume.opus"));
+    for secs in [0.0, 0.75] {
+        reader.seek(secs).unwrap();
+        let half = read_all(&mut reader);
+        let full = &full[full.len() - half.len()..];
+        let difference = half.iter().zip(full).map(|(a, b)| (a * 2.0 - b).abs());
+        assert!(difference.fold(0.0, f32::max) < 0.001, "from {secs}");
+    }
+}
+
+#[test]
 fn seeking_is_exact_in_every_format() {
-    for (name, files, limit) in formats() {
-        let whole = read_all(&mut open(&files[0]));
-        let mut reader = open(&files[0]);
+    for format in formats() {
+        let (name, rate, len) = (format.name, format.rate, format.len());
+        let whole = read_all(&mut open(&format.files[0]));
+        let mut reader = open(&format.files[0]);
         for secs in [0.0, 0.01, 0.5, 1.234, 0.3, 1.49] {
             reader.seek(secs).unwrap();
             let after = read_all(&mut reader);
-            let skipped = (secs * f64::from(RATE)).round() as usize;
-            assert_eq!(after.len() / 2, LEN - skipped, "{name} from {secs}");
+            let skipped = (secs * f64::from(rate)).round() as usize;
+            assert_eq!(after.len() / 2, len - skipped, "{name} from {secs}");
             let difference = after
                 .iter()
                 .zip(&whole[skipped * 2..])
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0, f32::max);
             assert!(
-                difference < limit / 10.0,
+                difference < format.limit / 10.0,
                 "{name} from {secs}: {difference}"
             );
         }
@@ -114,7 +152,7 @@ fn seeking_is_exact_in_every_format() {
         reader.seek(1.0).unwrap();
         assert_eq!(
             read_all(&mut reader).len() / 2,
-            LEN / 3,
+            len / 3,
             "{name} back again"
         );
     }
@@ -122,16 +160,17 @@ fn seeking_is_exact_in_every_format() {
 
 #[test]
 fn tracks_join_without_a_gap() {
-    for (name, files, limit) in formats() {
+    for format in formats() {
+        let name = format.name;
         for rate in [RATE, 48_000, 96_000] {
-            let (samples, points) = render(&files, rate, 1.0, 1.0);
+            let (samples, points) = render(&format.files, rate, 1.0, 1.0);
             assert_eq!(samples.len() / 2, 3 * rate as usize, "{name} at {rate}");
 
             let join = samples.len() / 4;
             let near = join - 3000..join + 3000;
             let error = worst_error(&samples[near.start * 2..near.end * 2], rate, near.start);
             // Lossy files are least exact at their edges, but a gap would measure 0.3.
-            let limit = if limit == LOSSY { 0.15 } else { 0.001 };
+            let limit = if format.limit == LOSSY { 0.15 } else { 0.001 };
             assert!(error < limit, "{name} at {rate}: {error} at the join");
 
             let next: Vec<_> = points.iter().filter(|point| point.steps > 0).collect();
@@ -186,7 +225,7 @@ fn very_short_tracks_are_all_counted() {
 
 #[test]
 fn speed_changes_length_but_not_pitch() {
-    let files = &formats()[1].1;
+    let files = &formats()[1].files;
     for speed in [0.5, 0.9, 1.5, 2.0] {
         let (samples, points) = render(files, RATE, speed, 1.0);
         let expected = (2.0 * LEN as f64 / speed) as usize;
@@ -203,7 +242,7 @@ fn speed_changes_length_but_not_pitch() {
 
 #[test]
 fn pitch_changes_the_note_but_not_the_length() {
-    let files = &formats()[1].1;
+    let files = &formats()[1].files;
     for pitch in [0.5, 1.5, 2.0] {
         let (samples, _) = render(files, RATE, 1.0, pitch);
         assert_eq!(samples.len() / 2, 2 * LEN, "{pitch}x");
@@ -266,7 +305,7 @@ fn unusable_files_are_errors() {
 #[test]
 fn a_file_cut_short_plays_up_to_the_cut() {
     let folder = tempfile::tempdir().unwrap();
-    for name in ["a.mp3", "a.flac"] {
+    for name in ["a.mp3", "a.flac", "a.opus"] {
         let data = std::fs::read(fixture(name)).unwrap();
         let path = folder.path().join(name);
         std::fs::write(&path, &data[..data.len() / 2]).unwrap();

@@ -60,7 +60,7 @@ pub fn Shell() -> impl IntoView {
                     Page::Folders => view! { <FoldersPage /> }.into_any(),
                     Page::Favorites => view! { <FavoritesPage /> }.into_any(),
                     Page::Settings => view! { <SettingsPage /> }.into_any(),
-                    Page::Effects => view! { <EffectsPage /> }.into_any(),
+                    Page::Effects { .. } => view! { <EffectsPage /> }.into_any(),
                     Page::Folder(path) => view! { <FolderPage path /> }.into_any(),
                     Page::Artist(name) => view! { <ArtistPage name /> }.into_any(),
                     Page::Album(track) => view! { <AlbumPage track /> }.into_any(),

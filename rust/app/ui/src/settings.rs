@@ -8,7 +8,7 @@ use zofio_core::{folder, library};
 use crate::app::{Page, use_app};
 use crate::color;
 use crate::icon::{Glyph, Icon, IconButton};
-use crate::parts::{Header, Slider};
+use crate::parts::{AddSongs, Header, Slider};
 
 #[component]
 pub fn SettingsPage() -> impl IntoView {
@@ -90,12 +90,12 @@ pub fn SettingsPage() -> impl IntoView {
 
             <h2>"Music folders"</h2>
             <div class="panel">
+                <Show when=move || app.is_phone.get()>
+                    <p class="setting">"ZOFIO shows all music on this phone."</p>
+                </Show>
                 {folders} {added}
                 <div class="actions">
-                    <button class="button" on:click=move |_| app.add_folder()>
-                        <Glyph icon=Icon::Add />
-                        "Add folder"
-                    </button>
+                    <AddSongs />
                     <button class="button quiet" disabled=scanning on:click=move |_| app.rescan()>
                         <Glyph icon=Icon::Refresh />
                         {move || if scanning() { "Looking for songs…" } else { "Look for new songs" }}
@@ -122,7 +122,10 @@ pub fn SettingsPage() -> impl IntoView {
 
             <h2>"Audio"</h2>
             <div class="panel">
-                <button class="line choice" on:click=move |_| app.open(Page::Effects)>
+                <button
+                    class="line choice"
+                    on:click=move |_| app.open(Page::Effects { from_player: false })
+                >
                     <Glyph icon=Icon::Effects />
                     <span class="line-text">"Speed and pitch"</span>
                     <Glyph icon=Icon::Open />

@@ -88,6 +88,8 @@ pub struct LibraryState {
     /// The folder that is always scanned, if there is one.
     pub main_folder: Option<String>,
     pub scanning: bool,
+    /// The phone's songs cannot be seen until the user allows it.
+    pub needs_permission: bool,
 }
 
 /// Everything the window needs when it opens.
@@ -98,6 +100,8 @@ pub struct StartState {
     pub settings: Settings,
     pub player: PlayerState,
     pub version: String,
+    /// Phones list their songs themselves, so there are no folders to choose.
+    pub is_phone: bool,
 }
 
 /// A short message for the user.

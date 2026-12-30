@@ -3,5 +3,5 @@
 mod scan;
 mod store;
 
-pub use scan::{Problem, Scan, scan};
+pub use scan::{Problem, Scan, scan, scan_files};
 pub use store::{FileStamp, IndexedTrack, Store, StoreError};

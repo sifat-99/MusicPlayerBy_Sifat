@@ -241,6 +241,12 @@ struct Engine {
     queue_revision: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Direction {
+    Forward,
+    Back,
+}
+
 impl Engine {
     fn new(
         open_output: OpenOutput,
@@ -320,7 +326,7 @@ impl Engine {
             }
             Command::Previous => {
                 if self.queue.go_back().is_some() {
-                    self.load(0.0);
+                    self.load_towards(Direction::Back, 0.0);
                 }
             }
             Command::JumpTo(index) => {
@@ -391,9 +397,13 @@ impl Engine {
         self.queue_revision += 1;
     }
 
-    /// Restarts rendering from the current track at `secs`, dropping what was buffered.
-    /// Tracks that cannot be played are skipped.
     fn load(&mut self, secs: f64) {
+        self.load_towards(Direction::Forward, secs);
+    }
+
+    /// Restarts rendering from the current track at `secs`, dropping what was buffered.
+    /// Tracks that cannot be played are skipped in this direction.
+    fn load_towards(&mut self, direction: Direction, secs: f64) {
         self.renderer = None;
         self.prepared.clear();
         self.timeline.clear();
@@ -403,7 +413,7 @@ impl Engine {
             self.set_base(secs);
             return;
         }
-        let mut secs = secs;
+        let (mut direction, mut secs) = (direction, secs);
         while let Some(track) = self.queue.current().cloned() {
             let opened = open_track(&track).and_then(|mut reader| {
                 self.duration = duration_of(&track, &reader);
@@ -426,6 +436,11 @@ impl Engine {
                 Err(error) => {
                     self.report_failure(track, &error);
                     secs = 0.0;
+                    if direction == Direction::Back && self.queue.go_back().is_some() {
+                        continue;
+                    }
+                    // Nothing before it plays either, so return to where the user was.
+                    direction = Direction::Forward;
                     if self.queue.advance().is_none() {
                         break;
                     }

@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 
 use symphonia::core::audio::{AudioSpec, Channels, Position};
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
@@ -12,10 +13,10 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
 use thiserror::Error as ThisError;
 
-use crate::{CHANNELS, mp4};
+use crate::{CHANNELS, mp4, opus};
 
 /// Decoders need a run-up after a seek before their output is exact.
-const PRE_ROLL_SECS: f64 = 0.15;
+const PRE_ROLL_SECS: f64 = 0.3;
 /// Give up on a file after this many damaged packets in a row.
 const MAX_BAD_PACKETS: u32 = 50;
 /// Files with coarse time stamps can be off by up to this many frames.
@@ -85,8 +86,8 @@ impl TrackReader {
             .as_ref()
             .and_then(|parameters| parameters.audio())
             .ok_or_else(|| unsupported("unknown audio format"))?;
-        let decoder = symphonia::default::get_codecs()
-            .make_audio_decoder(parameters, &AudioDecoderOptions::default())?;
+        let decoder =
+            opus::codecs().make_audio_decoder(parameters, &AudioDecoderOptions::default())?;
         let sample_rate = parameters
             .sample_rate
             .filter(|&rate| rate > 0)
@@ -97,7 +98,12 @@ impl TrackReader {
             .ok_or_else(|| unsupported("unknown time base"))?;
 
         let range = mp4::audible_range(&mut File::open(path)?, sample_rate).unwrap_or(None);
-        let start = range.map_or(0, |range| range.start as i64);
+        // Ogg's time stamps count the start-up sound of Opus, but not that of Vorbis.
+        let start_up = track
+            .delay
+            .filter(|_| parameters.codec == CODEC_ID_OPUS)
+            .unwrap_or(0);
+        let start = range.map_or(i64::from(start_up), |range| range.start as i64);
         let length = range.and_then(|range| range.length);
         let duration = length.or_else(|| {
             let frames = track.num_frames?;

@@ -4,7 +4,7 @@ use leptos::{html, prelude::*};
 use zofio_core::Track;
 use zofio_core::ipc::{PlayerCommand, QueueEntry};
 
-use crate::app::{App, Page, use_app};
+use crate::app::{App, use_app};
 use crate::icon::{Icon, IconButton};
 use crate::parts::{FavoriteButton, Picture, Slider, SongRow, VirtualList, artist_name, clock};
 
@@ -122,10 +122,7 @@ pub fn PlayerScreen() -> impl IntoView {
                 <IconButton
                     icon=Icon::Effects
                     label="Speed and pitch"
-                    on_press=move || {
-                        app.player_open.set(false);
-                        app.open(Page::Effects);
-                    }
+                    on_press=move || app.open_effects()
                 />
                 <IconButton
                     icon=Icon::Queue

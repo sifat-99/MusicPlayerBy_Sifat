@@ -8,7 +8,7 @@ use lofty::file::TaggedFileExt;
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt};
 use zofio_core::{Artwork, Track};
-use zofio_library::{Scan, Store, scan};
+use zofio_library::{Scan, Store, scan, scan_files};
 
 const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4];
 const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9];
@@ -49,7 +49,15 @@ impl Rig {
 
     fn scan_folders(&mut self, folders: &[PathBuf]) -> Scan {
         let known = self.store.file_stamps().unwrap();
-        let result = scan(folders, &known, &self.artwork, |_| {});
+        self.save(scan(folders, &known, &self.artwork, |_| {}))
+    }
+
+    fn scan_files(&mut self, files: &[PathBuf]) -> Scan {
+        let known = self.store.file_stamps().unwrap();
+        self.save(scan_files(files, &known, &self.artwork, |_| {}))
+    }
+
+    fn save(&mut self, result: Scan) -> Scan {
         self.store
             .update_tracks(&result.changed, &result.removed)
             .unwrap();
@@ -106,12 +114,12 @@ fn counts(scan: &Scan) -> [usize; 4] {
 fn tags_and_artwork_are_read_from_every_format() {
     let mut rig = Rig::new();
     let cover = (PictureType::CoverFront, MimeType::Jpeg, JPEG);
-    let paths = ["a.mp3", "a.m4a", "a.flac", "a.ogg"].map(|name| {
+    let paths = ["a.mp3", "a.m4a", "a.flac", "a.ogg", "a.opus"].map(|name| {
         let path = rig.add(name, name);
         write_tags(&path, "গান", std::slice::from_ref(&cover));
         path
     });
-    assert_eq!(counts(&rig.scan()), [4, 0, 0, 0]);
+    assert_eq!(counts(&rig.scan()), [5, 0, 0, 0]);
     for path in &paths {
         let track = rig.track(path);
         assert_eq!(track.title, "গান", "{path:?}");
@@ -208,6 +216,28 @@ fn links_are_followed_without_going_round_in_circles() {
     std::os::unix::fs::symlink(elsewhere.path(), rig.music.join("linked")).unwrap();
     rig.scan();
     assert_eq!(rig.titles(), ["other", "song"]);
+}
+
+#[test]
+fn a_list_of_files_can_be_scanned_instead_of_folders() {
+    let mut rig = Rig::new();
+    let one = rig.add("a.mp3", "one.mp3");
+    let two = rig.add("b.flac", "two.flac");
+    let text = rig.add("a.mp3", "notes.txt");
+    rig.add("a.mp3", "not listed.mp3");
+
+    let list = [one.clone(), one.clone(), two.clone(), text];
+    assert_eq!(counts(&rig.scan_files(&list)), [2, 0, 0, 0]);
+    assert_eq!(counts(&rig.scan_files(&list)), [0, 2, 0, 0]);
+    assert_eq!(rig.titles(), ["one", "two"]);
+
+    // No longer listed, or gone although it is still listed.
+    assert_eq!(
+        counts(&rig.scan_files(std::slice::from_ref(&two))),
+        [0, 1, 1, 0]
+    );
+    fs::remove_file(&two).unwrap();
+    assert_eq!(counts(&rig.scan_files(&[one, two])), [1, 0, 1, 0]);
 }
 
 #[test]

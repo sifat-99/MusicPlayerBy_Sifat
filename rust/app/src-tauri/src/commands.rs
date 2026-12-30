@@ -104,6 +104,26 @@ pub async fn pick_folder(app: AppHandle) -> Answer<Option<String>> {
     }
 }
 
+/// Asks for permission to see the phone's songs, then looks for them.
+#[tauri::command]
+pub async fn ask_for_songs(app: AppHandle) -> Answer<()> {
+    #[cfg(target_os = "android")]
+    crate::android::ask_for_songs(&app)
+        .await
+        .map_err(|e| e.to_string())?;
+    library::rescan(&app);
+    Ok(())
+}
+
+/// Leaves the app, as the phone's Back button does on the first page. Music plays on.
+#[tauri::command]
+pub async fn leave(app: AppHandle) -> Answer<()> {
+    #[cfg(target_os = "android")]
+    crate::android::leave(&app).map_err(|e| e.to_string())?;
+    let _ = app;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn open_project_page(app: AppHandle) -> Answer<()> {
     app.opener()

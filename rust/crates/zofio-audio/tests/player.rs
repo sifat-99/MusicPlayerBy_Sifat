@@ -313,6 +313,23 @@ fn unplayable_tracks_are_skipped() {
 }
 
 #[test]
+fn going_back_skips_unplayable_tracks_backwards() {
+    let folder = tempfile::tempdir().unwrap();
+    let missing = at(&folder.path().join("missing.flac"));
+    let [a, b] = both();
+    let rig = Rig::playing(&[missing.clone(), a, missing, b]);
+    rig.player.jump_to(3);
+    rig.wait("the last track", |now| now.index == Some(3));
+    rig.player.previous();
+    rig.wait("the second track", |now| now.index == Some(1));
+    // Nothing before it can be played, so it starts again.
+    rig.player.previous();
+    rig.settle();
+    let now = rig.wait("the second track", |now| now.index == Some(1));
+    assert_eq!(now.status, Status::Playing);
+}
+
+#[test]
 fn a_track_that_breaks_off_is_reported() {
     let folder = tempfile::tempdir().unwrap();
     let cut = folder.path().join("cut.m4a");

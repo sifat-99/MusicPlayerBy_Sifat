@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["app/src-tauri", "app/ui", "crates/*"]
+members = ["app/src-tauri", "app/ui", "crates/*", "plugins/*"]
 # The window needs the system's web view and `zofio-ui` is only useful as WASM.
 default-members = ["crates/*"]
 
@@ -14,9 +14,11 @@ publish = false
 zofio-audio = { path = "crates/zofio-audio" }
 zofio-core = { path = "crates/zofio-core" }
 zofio-library = { path = "crates/zofio-library" }
+tauri-plugin-zofio-mobile = { path = "plugins/tauri-plugin-zofio-mobile" }
 cpal = "0.18"
 fastrand = { version = "2", default-features = false }
 lofty = "0.26"
+ropus = "0.14.0"
 rtrb = "0.3"
 rubato = "5"
 rusqlite = { version = "0.44", features = ["bundled"] }
