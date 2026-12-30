@@ -111,7 +111,8 @@ mod desktop {
             let page = ask(port, "GET /player.html?muted HTTP/1.1\r\nHost: x\r\n\r\n");
             assert!(page.starts_with("HTTP/1.1 200 OK\r\n"), "{page}");
             assert!(page.contains("Content-Security-Policy: default-src 'none';"));
-            assert!(page.ends_with("</html>\n"));
+            // Git may give the file other line endings on Windows.
+            assert!(page.trim_end().ends_with("</html>"));
             assert!(ask(port, "GET /player.js HTTP/1.1\r\n\r\n").contains("text/javascript"));
             for request in [
                 "GET / HTTP/1.1\r\n\r\n",
