@@ -16,8 +16,13 @@ val tauriProperties = Properties().apply {
 
 android {
     compileSdk = 37
-    // Gradle needs it to remove debugging information from the libraries.
-    System.getenv("NDK_HOME")?.let { ndkPath = it }
+    // Gradle needs both to remove debugging information from the libraries. Without the right
+    // version it only warns, and the app becomes three times as big.
+    System.getenv("NDK_HOME")?.let { ndk ->
+        val about = Properties().apply { file("$ndk/source.properties").inputStream().use { load(it) } }
+        ndkPath = ndk
+        ndkVersion = about.getProperty("Pkg.Revision")
+    }
     namespace = "com.sifat.dev.zofio"
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
