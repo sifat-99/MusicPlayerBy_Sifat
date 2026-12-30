@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Settings, Track, TrackKey};
+use crate::{Settings, Track};
 
 /// Event names, sent from the background part to the window.
 pub mod events {
@@ -96,12 +96,24 @@ pub struct LibraryState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StartState {
     pub library: LibraryState,
-    pub favorites: Vec<TrackKey>,
+    /// Oldest first.
+    pub favorites: Vec<Track>,
     pub settings: Settings,
     pub player: PlayerState,
     pub version: String,
     /// Phones list their songs themselves, so there are no folders to choose.
     pub is_phone: bool,
+    /// Address of the page that holds YouTube's player.
+    pub player_page: Option<String>,
+}
+
+/// Pages that the app can open in the browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutsidePage {
+    Project,
+    YoutubeTerms,
+    GooglePrivacy,
 }
 
 /// A short message for the user.

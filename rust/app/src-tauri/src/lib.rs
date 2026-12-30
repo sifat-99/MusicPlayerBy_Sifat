@@ -7,7 +7,9 @@ mod commands;
 mod library;
 #[cfg(desktop)]
 mod media_keys;
+mod online;
 mod playback;
+mod player_page;
 
 use std::error::Error;
 
@@ -15,6 +17,7 @@ use tauri::{App, Manager};
 use zofio_audio::Player;
 
 use crate::library::Library;
+use crate::online::Online;
 
 /// Starts the app and returns when it closes.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -33,6 +36,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(tauri_plugin_zofio_mobile::init());
+    #[cfg(mobile)]
+    let builder = builder.register_uri_scheme_protocol("player", player_page::respond);
     let result = builder
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("artwork", artwork::respond)
@@ -47,7 +52,11 @@ pub fn run() {
             commands::pick_folder,
             commands::ask_for_songs,
             commands::leave,
-            commands::open_project_page,
+            commands::open_outside,
+            online::online_home,
+            online::online_search,
+            online::online_playlist,
+            online::online_similar,
         ])
         .setup(setup)
         .run(tauri::generate_context!());
@@ -65,6 +74,7 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let (player, events) = Player::new();
     app.manage(library);
     app.manage(player);
+    app.manage(Online::start());
     #[cfg(desktop)]
     media_keys::connect(app.handle());
     #[cfg(target_os = "android")]

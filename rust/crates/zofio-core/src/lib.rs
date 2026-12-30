@@ -5,12 +5,15 @@ pub mod filename;
 pub mod folder;
 pub mod ipc;
 pub mod library;
+pub mod online_player;
 pub mod queue;
 pub mod settings;
 pub mod track;
 pub mod version;
+pub mod youtube;
 
 pub use favorites::Favorites;
+pub use online_player::OnlinePlayer;
 pub use queue::Queue;
 pub use settings::{AppMode, Settings};
 pub use track::{Artwork, Source, Track, TrackKey};

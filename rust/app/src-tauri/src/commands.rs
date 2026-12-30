@@ -5,20 +5,20 @@ use std::time::Duration;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use zofio_audio::Player;
-use zofio_core::ipc::{PlayerCommand, QueueEntry, StartState};
-use zofio_core::{Settings, TrackKey};
+use zofio_core::ipc::{OutsidePage, PlayerCommand, QueueEntry, StartState};
+use zofio_core::{Settings, Track, TrackKey};
 
 use crate::library::{self, Library};
+use crate::online::Online;
 use crate::playback;
-
-const PROJECT_PAGE: &str = "https://github.com/sifat-99/MusicPlayerBy_Sifat";
 
 type Answer<T> = Result<T, String>;
 
 #[tauri::command]
-pub fn start(library: State<Library>, player: State<Player>) -> StartState {
+pub fn start(library: State<Library>, player: State<Player>, online: State<Online>) -> StartState {
     StartState {
         player: playback::state(&player),
+        player_page: online.player_page.clone(),
         ..library.start_state()
     }
 }
@@ -61,8 +61,8 @@ pub fn control(player: State<Player>, command: PlayerCommand) {
 
 /// Returns all favorites afterwards.
 #[tauri::command]
-pub fn toggle_favorite(library: State<Library>, key: TrackKey) -> Answer<Vec<TrackKey>> {
-    library.toggle_favorite(&key).map_err(|e| e.to_string())
+pub fn toggle_favorite(library: State<Library>, track: Track) -> Answer<Vec<Track>> {
+    library.toggle_favorite(&track).map_err(|e| e.to_string())
 }
 
 /// Returns the settings as they were saved.
@@ -124,9 +124,15 @@ pub async fn leave(app: AppHandle) -> Answer<()> {
     Ok(())
 }
 
+/// Opens a page in the browser.
 #[tauri::command]
-pub fn open_project_page(app: AppHandle) -> Answer<()> {
+pub fn open_outside(app: AppHandle, page: OutsidePage) -> Answer<()> {
+    let address = match page {
+        OutsidePage::Project => "https://github.com/sifat-99/MusicPlayerBy_Sifat",
+        OutsidePage::YoutubeTerms => "https://www.youtube.com/t/terms",
+        OutsidePage::GooglePrivacy => "https://policies.google.com/privacy",
+    };
     app.opener()
-        .open_url(PROJECT_PAGE, None::<&str>)
+        .open_url(address, None::<&str>)
         .map_err(|e| e.to_string())
 }

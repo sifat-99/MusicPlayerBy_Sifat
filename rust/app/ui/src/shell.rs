@@ -5,9 +5,11 @@ use wasm_bindgen::JsCast;
 
 use crate::app::{App, Page, use_app};
 use crate::color;
+use crate::home::{HomePage, PlaylistPage};
 use crate::icon::{Glyph, Icon};
+use crate::online::{VideoFrame, VideoSlot};
 use crate::pages::{
-    AlbumPage, ArtistPage, FavoritesPage, FolderPage, FoldersPage, HomePage, LibraryPage, SongsPage,
+    AlbumPage, ArtistPage, FavoritesPage, FolderPage, FoldersPage, LibraryPage, SongsPage,
 };
 use crate::player::{MiniPlayer, PlayerScreen};
 use crate::settings::{EffectsPage, SettingsPage};
@@ -51,6 +53,9 @@ pub fn Shell() -> impl IntoView {
                 <Links links=&TABS />
                 <hr />
                 <Links links=&MORE />
+                <Show when=move || app.online.is_active.get()>
+                    <VideoSlot />
+                </Show>
             </nav>
             <main class="page">
                 {move || match app.page() {
@@ -64,6 +69,7 @@ pub fn Shell() -> impl IntoView {
                     Page::Folder(path) => view! { <FolderPage path /> }.into_any(),
                     Page::Artist(name) => view! { <ArtistPage name /> }.into_any(),
                     Page::Album(track) => view! { <AlbumPage track /> }.into_any(),
+                    Page::Playlist(playlist) => view! { <PlaylistPage playlist /> }.into_any(),
                 }}
             </main>
             <MiniPlayer />
@@ -74,7 +80,12 @@ pub fn Shell() -> impl IntoView {
         <Show when=move || app.player_open.get()>
             <PlayerScreen />
         </Show>
-        <div class="notices" role="status">
+        <VideoFrame />
+        <div
+            class="notices"
+            class:above-video=move || app.online.is_active.get() && !app.player_open.get()
+            role="status"
+        >
             {move || {
                 app.notice
                     .get()

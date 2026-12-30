@@ -99,6 +99,17 @@ impl Queue {
         }
     }
 
+    /// Adds tracks at the end. While shuffle is on, they are mixed among themselves.
+    pub fn append(&mut self, tracks: Vec<Track>, seed: u64) {
+        let begin = self.tracks.len();
+        self.tracks.extend(tracks);
+        let mut added: Vec<usize> = (begin..self.tracks.len()).collect();
+        if self.shuffle {
+            fastrand::Rng::with_seed(seed).shuffle(&mut added);
+        }
+        self.order.extend(added);
+    }
+
     /// Empties the queue. The shuffle choice is kept.
     pub fn clear(&mut self) {
         self.tracks.clear();

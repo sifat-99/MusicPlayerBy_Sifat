@@ -1,20 +1,16 @@
-//! Home, Songs, Library, Folders and Favorites, and the pages inside them.
+//! Songs, Library, Folders and Favorites, and the pages inside them.
 
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use zofio_core::{Artwork, Track, TrackKey, folder, library};
+use zofio_core::{Artwork, Favorites, Track, TrackKey, folder, library};
 
-use crate::app::{App, Page, Songs, random_seed, use_app};
+use crate::app::{App, Page, Songs, use_app};
 use crate::icon::{Glyph, Icon, IconButton};
-use crate::parts::{
-    Empty, Header, NoSongs, Picture, SearchBox, SongList, UNKNOWN_ARTIST, artist_name, count,
-};
-
-const QUICK_PICKS: usize = 10;
+use crate::parts::{Empty, Header, NoSongs, Picture, SearchBox, SongList, UNKNOWN_ARTIST, count};
 
 /// Applies a function from [`library`] to some songs, and copies the result.
-fn select(songs: &Songs, pick: impl FnOnce(&[&Track]) -> Vec<Track>) -> Songs {
+pub fn select(songs: &Songs, pick: impl FnOnce(&[&Track]) -> Vec<Track>) -> Songs {
     Arc::new(pick(&songs.iter().collect::<Vec<_>>()))
 }
 
@@ -25,7 +21,7 @@ fn found(songs: &Songs, query: &str) -> Songs {
     select(songs, |songs| copy(library::search(songs, query)))
 }
 
-fn copy(tracks: Vec<&Track>) -> Vec<Track> {
+pub fn copy(tracks: Vec<&Track>) -> Vec<Track> {
     tracks.into_iter().cloned().collect()
 }
 
@@ -37,108 +33,9 @@ fn has_songs(app: App) -> Memo<bool> {
     Memo::new(move |_| app.songs.with(|songs| !songs.is_empty()))
 }
 
-#[component]
-pub fn HomePage() -> impl IntoView {
-    let app = use_app();
-    let query = app.home_search;
-    let is_searching = Memo::new(move |_| query.with(|query| !query.trim().is_empty()));
-    let results = Memo::new(move |_| app.songs.with(|songs| found(songs, &query.read())));
-    let any = has_songs(app);
-    view! {
-        <Header
-            title="Home"
-            detail=Signal::derive(move || {
-                let songs = app.songs.with(|songs| songs.len());
-                if songs == 0 { String::new() } else { count(songs, "song") }
-            })
-        >
-            <IconButton
-                class="phone-only"
-                icon=Icon::Heart
-                label="Favorites"
-                on_press=move || app.open(Page::Favorites)
-            />
-            <IconButton
-                class="phone-only"
-                icon=Icon::Settings
-                label="Settings"
-                on_press=move || app.open(Page::Settings)
-            />
-        </Header>
-        <Show when=move || any.get() fallback=NoSongs>
-            <SearchBox query label="Search songs, artists and albums" />
-            <Show when=move || is_searching.get() fallback=QuickPicks>
-                <Show
-                    when=move || results.with(|songs| !songs.is_empty())
-                    fallback=|| view! { <Empty icon=Icon::Search text="Nothing found" /> }
-                >
-                    <SongList songs=results query />
-                </Show>
-            </Show>
-        </Show>
-    }
-}
-
-#[component]
-fn QuickPicks() -> impl IntoView {
-    let app = use_app();
-    let seed = app.quick_picks_seed;
-    let picks = Memo::new(move |_| {
-        app.songs.with(|songs| {
-            select(songs, |songs| {
-                copy(library::quick_picks(songs, QUICK_PICKS, seed.get()))
-            })
-        })
-    });
-    view! {
-        <div class="scroll">
-            <button class="button" on:click=move |_| app.shuffle_all()>
-                <Glyph icon=Icon::Shuffle />
-                "Shuffle all songs"
-            </button>
-            <div class="section-title">
-                <h2>"Quick picks"</h2>
-                <IconButton
-                    icon=Icon::Refresh
-                    label="Other picks"
-                    on_press=move || seed.set(random_seed())
-                />
-            </div>
-            <div class="grid">
-                {move || {
-                    picks
-                        .get()
-                        .iter()
-                        .map(|song| {
-                            let key = song.key();
-                            let artist = artist_name(song);
-                            view! {
-                                <Card
-                                    title=song.title.clone()
-                                    detail=artist
-                                    artwork=song.artwork.clone()
-                                    icon=Icon::Note
-                                    on_press=move || {
-                                        // The rest of the library follows, as in the Songs tab.
-                                        let songs = app.songs.get_untracked();
-                                        let index = songs.iter().position(|song| song.key() == key);
-                                        if let Some(index) = index {
-                                            app.choose(&songs, index);
-                                        }
-                                    }
-                                />
-                            }
-                        })
-                        .collect_view()
-                }}
-            </div>
-        </div>
-    }
-}
-
 /// A picture with two lines of text below it.
 #[component]
-fn Card(
+pub fn Card(
     title: String,
     detail: String,
     artwork: Option<Artwork>,
@@ -167,7 +64,15 @@ pub fn SongsPage() -> impl IntoView {
                 let scanning = app.library.with(|library| library.scanning);
                 if scanning { "Looking for songs…".to_owned() } else { String::new() }
             })
-        />
+        >
+            <Show when=move || any.get()>
+                <IconButton
+                    icon=Icon::Shuffle
+                    label="Shuffle all songs"
+                    on_press=move || app.shuffle_all()
+                />
+            </Show>
+        </Header>
         <Show when=move || any.get() fallback=NoSongs>
             <SearchBox query label="Search songs, artists and albums" />
             <Show
@@ -405,9 +310,8 @@ pub fn FavoritesPage() -> impl IntoView {
     let app = use_app();
     let songs = Memo::new(move |_| {
         app.library.with(|library| {
-            let find = |key: &TrackKey| library.tracks.iter().find(|track| track.key() == *key);
-            app.favorites
-                .with(|keys| Arc::new(keys.iter().filter_map(find).cloned().collect::<Vec<_>>()))
+            let favorites = Favorites::new(app.favorites.get());
+            Arc::new(copy(favorites.available(&library.tracks)))
         })
     });
     view! {

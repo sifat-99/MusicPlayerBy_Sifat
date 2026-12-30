@@ -1,7 +1,7 @@
 //! Settings, and speed and pitch.
 
 use leptos::prelude::*;
-use zofio_core::ipc::PlayerCommand;
+use zofio_core::ipc::{OutsidePage, PlayerCommand};
 use zofio_core::settings::{MAX_FONT_SCALE, MIN_FONT_SCALE};
 use zofio_core::{folder, library};
 
@@ -141,11 +141,29 @@ pub fn SettingsPage() -> impl IntoView {
                     </span>
                     <button
                         class="button quiet"
-                        on:click=move |_| app.open_project_page()
+                        on:click=move |_| app.open_outside(OutsidePage::Project)
                     >
                         "View on GitHub"
                     </button>
                 </p>
+                <p class="setting">
+                    "Online songs come from YouTube and are played by YouTube's own player. "
+                    "By playing them you agree to YouTube's terms."
+                </p>
+                <div class="actions">
+                    <button
+                        class="button quiet"
+                        on:click=move |_| app.open_outside(OutsidePage::YoutubeTerms)
+                    >
+                        "YouTube's terms"
+                    </button>
+                    <button
+                        class="button quiet"
+                        on:click=move |_| app.open_outside(OutsidePage::GooglePrivacy)
+                    >
+                        "Google's privacy policy"
+                    </button>
+                </div>
             </div>
         </div>
     }

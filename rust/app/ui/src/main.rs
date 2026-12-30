@@ -3,7 +3,9 @@
 mod app;
 mod bridge;
 mod color;
+mod home;
 mod icon;
+mod online;
 mod pages;
 mod parts;
 mod player;

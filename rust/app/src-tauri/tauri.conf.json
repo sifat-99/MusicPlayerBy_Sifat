@@ -23,14 +23,14 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' artwork: http://artwork.localhost; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' artwork: http://artwork.localhost https://i.ytimg.com https://*.googleusercontent.com https://*.ggpht.com; frame-src http://localhost:* http://player.localhost; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {
     "active": true,
     "category": "Music",
     "shortDescription": "Music player",
-    "longDescription": "Plays the music on your device, without the internet.",
+    "longDescription": "Plays songs from YouTube Music, and the music on your device without the internet.",
     "copyright": "Copyright © 2025 Sifat",
     "icon": [
       "icons/32x32.png",
@@ -40,7 +40,7 @@
       "icons/icon.ico"
     ],
     "targets": ["app", "dmg", "nsis", "deb", "appimage"],
-    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-" },
+    "macOS": { "minimumSystemVersion": "11.0", "signingIdentity": "-", "exceptionDomain": "localhost" },
     "linux": { "deb": { "depends": ["libasound2", "libdbus-1-3"] } },
     "android": { "minSdkVersion": 26 }
   }

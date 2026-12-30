@@ -14,7 +14,7 @@ fn tauri(module: &str, function: &str) -> Result<Function, JsValue> {
     value.dyn_into()
 }
 
-fn to_js(value: &impl Serialize) -> Result<JsValue, JsValue> {
+pub fn to_js(value: &impl Serialize) -> Result<JsValue, JsValue> {
     let serializer = serde_wasm_bindgen::Serializer::json_compatible();
     Ok(value.serialize(&serializer)?)
 }

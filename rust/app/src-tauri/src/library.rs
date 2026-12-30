@@ -64,11 +64,12 @@ impl Library {
         let inner = self.lock();
         StartState {
             library: self.state(&inner),
-            favorites: favorite_keys(&inner.favorites),
+            favorites: inner.favorites.tracks().to_vec(),
             settings: inner.settings.clone(),
             player: Default::default(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             is_phone: cfg!(mobile),
+            player_page: None,
         }
     }
 
@@ -91,17 +92,13 @@ impl Library {
     }
 
     /// Returns all favorites afterwards.
-    pub fn toggle_favorite(&self, key: &TrackKey) -> Result<Vec<TrackKey>, StoreError> {
+    pub fn toggle_favorite(&self, track: &Track) -> Result<Vec<Track>, StoreError> {
         let mut inner = self.lock();
-        let known = inner.tracks.iter().chain(inner.favorites.tracks());
-        let Some(track) = known.into_iter().find(|track| track.key() == *key).cloned() else {
-            return Ok(favorite_keys(&inner.favorites));
-        };
         let mut favorites = inner.favorites.clone();
-        favorites.toggle(&track);
+        favorites.toggle(track);
         inner.store.save_favorites(&favorites)?;
         inner.favorites = favorites;
-        Ok(favorite_keys(&inner.favorites))
+        Ok(inner.favorites.tracks().to_vec())
     }
 
     /// Returns the settings as saved, and whether different folders must be scanned.
@@ -190,10 +187,6 @@ impl Library {
     }
 }
 
-fn favorite_keys(favorites: &Favorites) -> Vec<TrackKey> {
-    favorites.tracks().iter().map(Track::key).collect()
-}
-
 /// Looks for new, changed and deleted songs in the background, then tells the window.
 pub fn rescan(app: &AppHandle) {
     {
@@ -256,6 +249,8 @@ fn describe(problems: &[Problem]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use zofio_core::Source;
+
     use super::*;
 
     struct Rig {
@@ -297,11 +292,12 @@ mod tests {
     #[test]
     fn choices_and_songs_survive_a_restart() {
         let Rig { folder, library } = rig(&["a.mp3"]);
-        let key = keys(&library).remove(0);
-        assert_eq!(
-            library.toggle_favorite(&key).expect("saved"),
-            std::slice::from_ref(&key)
-        );
+        let song = library.lock().tracks[0].clone();
+        let video_id = "online".to_owned();
+        let online = Track::new(Source::Online { video_id }, "Online");
+        library.toggle_favorite(&song).expect("saved");
+        let favorites = library.toggle_favorite(&online).expect("saved");
+        assert_eq!(favorites, [song.clone(), online.clone()]);
         let extra = folder.path().join("More");
         std::fs::create_dir(&extra).expect("created");
         std::fs::write(extra.join("c.mp3"), "x").expect("saved");
@@ -319,7 +315,7 @@ mod tests {
         let again = Library::open(&folder.path().join("data"), None).expect("opened");
         let state = again.start_state();
         assert_eq!(state.settings, settings);
-        assert_eq!(state.favorites, [key]);
+        assert_eq!(state.favorites, [song, online]);
         assert_eq!(state.library.tracks.len(), 2);
     }
 

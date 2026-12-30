@@ -58,6 +58,7 @@ pub fn Picture(
                                 src=address.clone()
                                 alt=""
                                 loading="lazy"
+                                referrerpolicy="no-referrer"
                                 decoding="async"
                                 on:error=move |_| broken.set(true)
                             />
@@ -102,7 +103,14 @@ pub fn SearchBox(query: RwSignal<String>, label: &'static str) -> impl IntoView 
                 aria-label=label
                 autocomplete="off"
                 spellcheck="false"
+                enterkeyhint="search"
                 bind:value=query
+                on:keydown:target=move |event| {
+                    // The results are there already. Without this, a phone's keyboard hides them.
+                    if event.key() == "Enter" {
+                        let _ = event.target().blur();
+                    }
+                }
             />
             <Show when=move || !query.get().is_empty()>
                 <IconButton
@@ -365,6 +373,9 @@ pub fn SongList(
     /// What was searched for to get these songs.
     #[prop(optional, into)]
     query: Signal<String>,
+    /// Queues only the chosen song. Online, similar ones follow by themselves.
+    #[prop(optional)]
+    alone: bool,
 ) -> impl IntoView {
     let app = use_app();
     let positions = letters.then(|| {
@@ -374,7 +385,13 @@ pub fn SongList(
     });
     let row = move |index: usize, song: Track| {
         let key = song.key();
-        let on_choose = move || app.choose(&songs.get_untracked(), index);
+        let on_choose = move || {
+            let songs = songs.get_untracked();
+            match songs.get(index) {
+                Some(song) if alone => app.choose(std::slice::from_ref(song), 0),
+                _ => app.choose(&songs, index),
+            }
+        };
         view! { <SongRow app song is_current=move || app.current.get() == Some(key.clone()) on_choose /> }
             .into_any()
     };
@@ -403,11 +420,9 @@ pub fn SongRow(
 ) -> impl IntoView {
     let is_current = Memo::new(move |_| is_current());
     let key = song.key();
-    let is_favorite = {
-        let key = key.clone();
-        Memo::new(move |_| app.is_favorite(&key))
-    };
+    let is_favorite = Memo::new(move |_| app.is_favorite(&key));
     let artist = artist_name(&song);
+    let favorite = song.clone();
     view! {
         <div class="song" class:current=is_current>
             <button
@@ -431,7 +446,7 @@ pub fn SongRow(
                 </Show>
                 <span class="song-time">{song.duration_ms.map(clock)}</span>
             </button>
-            <FavoriteButton app is_favorite on_press=move || app.toggle_favorite(key.clone()) />
+            <FavoriteButton app is_favorite on_press=move || app.toggle_favorite(favorite.clone()) />
         </div>
     }
 }

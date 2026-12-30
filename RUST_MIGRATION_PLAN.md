@@ -1,6 +1,6 @@
 # ZOFIO: Flutter to Rust migration plan
 
-Status: Phases 1 (core), 2 (audio and library) and 3 (screens and the Mac app) are built in `rust/` on the `rust-rewrite` branch. The complete offline app comes first, YouTube later. Phase 0: the YouTube test is done and direct streaming failed; the Android tests are still to do. Based on commit `2ce01ce` (v2.0.0+36499), read on 2026-12-29.
+Status: the offline app (Phases 1 to 5) and YouTube Music (Phase 7) are built in `rust/` on the `rust-rewrite` branch. GitHub builds it for Android, macOS, Windows and Linux. The iPhone version comes later. Based on commit `2ce01ce` (v2.0.0+36499), read on 2026-12-29.
 
 ## 1. Summary
 
@@ -285,13 +285,30 @@ An IPA must be signed with an Apple developer account to run on an iPhone. A fre
 
 **Done when:** it plays for 30 minutes with the screen locked, with working lock-screen controls, on a real iPhone.
 
-### Phase 7: Online features (L) - after the offline app
+### Phase 7: YouTube Music (L) - works on a Mac and on a phone
 
-Uses YouTube's embedded player: sign-in, search, quick picks and hits, with online songs played in YouTube's visible player. The local queue, mini player and media notification need a separate online mode.
+The main feature since 2026-12-30: Home shows YouTube Music, and songs on the device have the other tabs.
 
-[YouTube's rules](https://developers.google.com/youtube/terms/developer-policies) then apply: the player stays visible and at least 200x200 px with nothing drawn over it, and there is no background play, audio-only play or download. WebView apps must also [identify themselves](https://developers.google.com/youtube/terms/required-minimum-functionality). Official search allows [100 searches a day](https://developers.google.com/youtube/v3/determine_quota_cost) by default, shared by all users.
+- **Finding songs** (`zofio-online`): search for songs or videos, today's hits, playlists, and similar songs that follow by themselves. It asks what the YouTube Music website asks, without an account. There is no official way to do this: Google's own search allows [100 searches a day](https://developers.google.com/youtube/v3/determine_quota_cost), shared by all users. When YouTube changes its answers, `cargo run -p zofio-online --example ask` shows what is no longer understood.
+- **Playing songs** (`player_page.rs`, `player.js`): YouTube's own embedded player in a page of its own, so that YouTube's script cannot reach the app's commands. YouTube turns down pages without a web address, so desktop apps serve this page at `localhost`, and Android at `player.localhost`.
+- **[YouTube's rules](https://developers.google.com/youtube/terms/developer-policies):** the player stays visible on every page, at least 200x200 px, with nothing in front of it. Online songs pause when the app leaves the phone's screen, and cannot be downloaded.
 
-**Done when:** at least 19 of the 20 test videos play in the full app on Mac and Android, and a video that cannot be played says why.
+| Check (2026-12-30) | Result |
+|---|---|
+| 20 songs and 20 videos (Bangla, Hindi, Arabic, Japanese, English, classical, a live stream) in a page at `localhost` | 40 of 40 play, in about a second each |
+| The same in a page at `127.0.0.1`, or straight in the app's window | Turned down (errors 150 and 153) |
+| Packaged Mac app: search, play, seek, pause, next, moving on by itself, favorites | Works, also in Low Power Mode |
+| A song that YouTube does not play | Skipped, with a message |
+| No connection to YouTube | Says so; "Play" tries again |
+| Android 17 phone: search, play, pause, seek, next, moving on by itself, Back button | Works; a song starts within 5 seconds |
+| Leaving the app on the phone, and coming back | The sound stops within 1.5 seconds; "Play" goes on from the same place |
+| Changing between online songs and songs on the device | Works both ways, on the phone and on the Mac |
+
+**Not checked yet:** Windows, Linux, older Android versions, turning the phone's screen off during an online song, and sound (all tests were muted).
+
+**Left out:** signing in, the user's own YouTube playlists, lyrics, and the notification for online songs.
+
+**Before a release:** YouTube asks apps to [identify themselves](https://developers.google.com/youtube/terms/required-minimum-functionality) with an address made from the app's ID. The page passes that ID along, but its own address is `localhost`.
 
 ### Phase 8: Release and cutover (M)
 
@@ -315,7 +332,8 @@ The existing `main.yml` builds and publishes a Flutter release on every push to 
 | Risk | Impact | Response |
 |---|---|---|
 | Android stops playback in background | High | Phase 0 test; ExoPlayer fallback |
-| YouTube blocks direct streams | **Happened** | Direct streaming dropped; offline never depends on it |
+| YouTube blocks direct streams | **Happened** | Direct streaming dropped for YouTube's own player; offline never depends on it |
+| YouTube Music changes its answers | Medium: no search until an update | Reading them is in one file, and leaves out what it does not know |
 | YouTube's terms restrict unofficial streaming and downloading | High for store release | Already true today; Google Play may reject it. Keep online features separable |
 | Opus not decoded by Symphonia | **Solved** | `ropus`, a Rust version of the original decoder. `.webm` files are still left out |
 | HE-AAC songs lose their highest frequencies | Medium | Compare with the phone's own decoder in Phase 5 |
@@ -337,7 +355,7 @@ Checked on this Mac: Rust 1.101.0 is installed. Flutter and full Xcode are not, 
 ## 9. Decisions
 
 1. **UI stack:** decided on 2026-12-29: Tauri 2 + Leptos.
-2. **Online music:** decided on 2026-12-29: offline first, then YouTube through its embedded player. This gives up background play and downloads for online songs.
+2. **Online music:** decided on 2026-12-29: offline first, then YouTube through its embedded player. This gives up background play and downloads for online songs. Since 2026-12-30, YouTube Music is the main feature, and the iPhone version comes later.
 
    Without `rustypipe`, the app no longer has to be GPL-3.0, so the licence is a free choice.
 3. **Platforms:** decided on 2026-12-30: Android (APK), macOS (DMG), iPhone (IPA), Windows (EXE) and Linux. Screens are designed for phones first and adapt to desktop windows. macOS comes first because it can be tested on this machine.

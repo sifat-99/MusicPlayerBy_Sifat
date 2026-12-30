@@ -6,6 +6,7 @@ use zofio_core::ipc::{PlayerCommand, QueueEntry};
 
 use crate::app::{App, use_app};
 use crate::icon::{Icon, IconButton};
+use crate::online::VideoSlot;
 use crate::parts::{FavoriteButton, Picture, Slider, SongRow, VirtualList, artist_name, clock};
 
 fn current_track(app: App) -> Memo<Option<Track>> {
@@ -42,9 +43,11 @@ pub fn MiniPlayer() -> impl IntoView {
     move || {
         track.get().map(|track| {
             let artist = artist_name(&track);
+            let is_online = track.is_online();
             view! {
-                <section class="mini" aria-label="Player">
+                <section class="mini" class:online=is_online aria-label="Player">
                     <div class="mini-progress" style:width=progress></div>
+                    {is_online.then(|| view! { <VideoSlot class="phone-only" /> })}
                     <button
                         class="mini-main"
                         aria-label="Open player"
@@ -89,7 +92,8 @@ pub fn MiniPlayer() -> impl IntoView {
 pub fn PlayerScreen() -> impl IntoView {
     let app = use_app();
     let track = current_track(app);
-    let queue_open = RwSignal::new(false);
+    // Online the list fills itself, so it is worth seeing.
+    let queue_open = RwSignal::new(app.online.is_active.get_untracked());
     let screen = NodeRef::<html::Div>::new();
     Effect::new(move || {
         if let Some(screen) = screen.get() {
@@ -98,6 +102,7 @@ pub fn PlayerScreen() -> impl IntoView {
         }
     });
     let shuffled = Memo::new(move |_| app.player.with(|now| now.shuffle));
+    let is_online = app.online.is_active;
     let place = move || {
         app.player
             .with(|now| format!("{} / {}", now.place + 1, now.queue_length))
@@ -105,6 +110,7 @@ pub fn PlayerScreen() -> impl IntoView {
     view! {
         <div
             class="player"
+            class:online=is_online
             class:with-queue=queue_open
             role="dialog"
             aria-modal="true"
@@ -119,11 +125,14 @@ pub fn PlayerScreen() -> impl IntoView {
                     on_press=move || app.player_open.set(false)
                 />
                 <span class="player-place">{place}</span>
-                <IconButton
-                    icon=Icon::Effects
-                    label="Speed and pitch"
-                    on_press=move || app.open_effects()
-                />
+                // YouTube's player has a menu of its own for the speed.
+                <Show when=move || !is_online.get()>
+                    <IconButton
+                        icon=Icon::Effects
+                        label="Speed and pitch"
+                        on_press=move || app.open_effects()
+                    />
+                </Show>
                 <IconButton
                     icon=Icon::Queue
                     label="Up next"
@@ -137,9 +146,16 @@ pub fn PlayerScreen() -> impl IntoView {
                         track.get().map(|track| {
                             let artist = artist_name(&track);
                             view! {
-                                <div class="cover" class:glowing=app.playing>
-                                    <Picture artwork=track.artwork />
-                                </div>
+                                {if track.is_online() {
+                                    view! { <VideoSlot /> }.into_any()
+                                } else {
+                                    view! {
+                                        <div class="cover" class:glowing=app.playing>
+                                            <Picture artwork=track.artwork />
+                                        </div>
+                                    }
+                                        .into_any()
+                                }}
                                 <div class="player-text">
                                     <h2 dir="auto">{track.title}</h2>
                                     <p dir="auto">{artist}</p>
@@ -183,8 +199,8 @@ pub fn PlayerScreen() -> impl IntoView {
                                     app.current.get().is_some_and(|key| app.is_favorite(&key))
                                 })
                                 on_press=move || {
-                                    if let Some(key) = app.current.get_untracked() {
-                                        app.toggle_favorite(key);
+                                    if let Some(track) = track.get_untracked() {
+                                        app.toggle_favorite(track);
                                     }
                                 }
                             />
