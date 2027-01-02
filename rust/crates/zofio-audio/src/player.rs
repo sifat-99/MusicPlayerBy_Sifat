@@ -7,11 +7,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use zofio_core::ipc::PlayerStatus as Status;
-use zofio_core::ipc::QueueEntry;
-use zofio_core::{Queue, Repeat, Session, Track, TrackKey};
+use zofio_core::ipc::{OnAir, QueueEntry};
+use zofio_core::{Queue, Repeat, Session, Source, Track, TrackKey};
 
+use crate::live::Monitor;
 use crate::output::{self, Feed, OutputDevice, Sink};
-use crate::{CHANNELS, OpenError, Renderer, TrackReader};
+use crate::{CHANNELS, LiveReader, OpenError, OpenStation, Renderer, TrackReader};
 
 /// How often the engine tops up the buffer while playing. The buffer lasts much longer.
 const TICK: Duration = Duration::from_millis(20);
@@ -41,6 +42,8 @@ pub struct Snapshot {
     pub queue_revision: u64,
     /// Place of `track` in [`Player::queue`].
     pub place: usize,
+    /// Only while `track` is a radio station.
+    pub on_air: Option<OnAir>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,11 +89,22 @@ pub struct Player {
 
 impl Player {
     /// Uses the system's default sound device, which is opened when playback first starts.
+    /// It plays files only.
     pub fn new() -> (Self, Receiver<Event>) {
         Self::with_output(Box::new(output::open_default))
     }
 
+    /// Like [`Self::new`], but also plays radio stations.
+    pub fn with_stations(open_station: OpenStation) -> (Self, Receiver<Event>) {
+        Self::with(Box::new(output::open_default), open_station)
+    }
+
     pub fn with_output(open_output: OpenOutput) -> (Self, Receiver<Event>) {
+        let no_stations = |_: &str| Err("this player has no radio".to_owned());
+        Self::with(open_output, Arc::new(no_stations))
+    }
+
+    pub fn with(open_output: OpenOutput, open_station: OpenStation) -> (Self, Receiver<Event>) {
         let (commands, inbox) = mpsc::channel();
         let (events, event_receiver) = mpsc::channel();
         let snapshot = Arc::new(Mutex::new(Snapshot {
@@ -106,12 +120,13 @@ impl Player {
             volume: 1.0,
             queue_revision: 0,
             place: 0,
+            on_air: None,
         }));
         let queue = Arc::new(Mutex::new(Queue::default()));
         let shared = (Arc::clone(&snapshot), Arc::clone(&queue));
         // The engine is made on its own thread because sound devices may not change threads.
         let thread = std::thread::spawn(move || {
-            Engine::new(open_output, events, shared).run(&inbox);
+            Engine::new(open_output, open_station, events, shared).run(&inbox);
         });
         let player = Self {
             commands,
@@ -272,6 +287,9 @@ struct Engine {
     pitch: f64,
     volume: f32,
     open_output: OpenOutput,
+    open_station: OpenStation,
+    /// Only while a station plays.
+    monitor: Option<Monitor>,
     output: Option<Output>,
     /// `None` when stopped, or when the whole queue has been rendered.
     renderer: Option<Renderer>,
@@ -297,6 +315,7 @@ enum Direction {
 impl Engine {
     fn new(
         open_output: OpenOutput,
+        open_station: OpenStation,
         events: Sender<Event>,
         (snapshot, shared_queue): (Arc<Mutex<Snapshot>>, Arc<Mutex<Queue>>),
     ) -> Self {
@@ -308,6 +327,8 @@ impl Engine {
             pitch: 1.0,
             volume: 1.0,
             open_output,
+            open_station,
+            monitor: None,
             output: None,
             renderer: None,
             timeline: VecDeque::new(),
@@ -380,13 +401,17 @@ impl Engine {
             }),
             Command::Resume if self.status == Status::Paused => {
                 self.status = Status::Playing;
-                if self.output.is_none() {
+                if self.output.is_none() || self.has_station() {
                     self.load(self.position());
                 }
                 self.apply_status();
             }
             Command::Pause if self.status == Status::Playing => {
                 self.status = Status::Paused;
+                if self.has_station() {
+                    // What it sends now would be old by the time playback goes on.
+                    self.load_station();
+                }
                 self.apply_status();
             }
             Command::Resume | Command::Pause | Command::Quit => {}
@@ -407,7 +432,7 @@ impl Engine {
                 }
             }
             Command::Seek(position) => {
-                if self.status != Status::Stopped {
+                if self.status != Status::Stopped && !self.has_station() {
                     self.load(position.as_secs_f64());
                 }
             }
@@ -420,10 +445,11 @@ impl Engine {
             Command::Effects(speed, pitch) => {
                 self.speed = limit(speed, self.speed);
                 self.pitch = limit(pitch, self.pitch);
-                let applied = self
-                    .renderer
-                    .as_mut()
-                    .is_some_and(|renderer| renderer.set_effects(self.speed, self.pitch));
+                let applied = self.has_station()
+                    || self
+                        .renderer
+                        .as_mut()
+                        .is_some_and(|renderer| renderer.set_effects(self.speed, self.pitch));
                 if !applied && self.output.is_some() {
                     self.load(self.position());
                 }
@@ -462,6 +488,7 @@ impl Engine {
         self.share_queue();
         self.status = Status::Stopped;
         self.renderer = None;
+        self.monitor = None;
         self.timeline.clear();
         self.prepared.clear();
         self.duration = None;
@@ -481,6 +508,11 @@ impl Engine {
     /// Restarts rendering from the current track at `secs`, dropping what was buffered.
     /// Tracks that cannot be played are skipped in this direction.
     fn load_towards(&mut self, direction: Direction, secs: f64) {
+        if self.has_station() {
+            self.load_station();
+            return;
+        }
+        self.monitor = None;
         self.renderer = None;
         self.prepared.clear();
         self.timeline.clear();
@@ -530,6 +562,38 @@ impl Engine {
         self.stop();
     }
 
+    fn has_station(&self) -> bool {
+        self.queue.current().is_some_and(Track::is_station)
+    }
+
+    /// The speed of what plays. Nobody can hear more of a broadcast than there is.
+    fn current_speed(&self) -> f64 {
+        if self.has_station() { 1.0 } else { self.speed }
+    }
+
+    /// Connects to the current station, or ends the connection unless it should play.
+    fn load_station(&mut self) {
+        self.renderer = None;
+        self.monitor = None;
+        self.prepared.clear();
+        self.timeline.clear();
+        self.duration = None;
+        let wants_sound = self.status == Status::Playing;
+        if wants_sound
+            && (self.output.is_some() || self.open_device())
+            && let Some(Track {
+                source: Source::Station { url },
+                ..
+            }) = self.queue.current()
+        {
+            let reader = LiveReader::open(url, Arc::clone(&self.open_station));
+            self.monitor = Some(reader.monitor());
+            self.renderer = Renderer::new(self.device_rate(), reader, 0.0, 1.0, 1.0).ok();
+        }
+        self.set_base(0.0);
+        self.apply_status();
+    }
+
     fn set_base(&mut self, secs: f64) {
         let rate = f64::from(self.device_rate());
         let frame = self.output.as_ref().map_or(0, |output| {
@@ -540,7 +604,7 @@ impl Engine {
             frame,
             steps: 0,
             secs,
-            secs_per_frame: self.speed / rate,
+            secs_per_frame: self.current_speed() / rate,
         });
     }
 
@@ -655,11 +719,15 @@ impl Engine {
                     };
                     failures.extend(broken.cloned().map(|track| (track, error)));
                 }
+                if queue.current().is_some_and(Track::is_station) {
+                    // The user has chosen this one. Another would be a surprise.
+                    return None;
+                }
                 for (steps, track) in (1..).zip(queue.upcoming().skip(prepared.len())) {
                     match open_track(track) {
                         Ok(reader) => {
                             prepared.push_back(duration_of(track, &reader));
-                            return Some((steps, reader));
+                            return Some((steps, reader.into()));
                         }
                         Err(error) => {
                             prepared.push_back(None);
@@ -705,11 +773,14 @@ impl Engine {
             duration: self.duration,
             shuffle: self.queue.is_shuffled(),
             repeat: self.queue.repeat(),
-            speed: self.speed,
+            speed: self.current_speed(),
             pitch: self.pitch,
             volume: self.volume,
             queue_revision: self.queue_revision,
             place: self.queue.place(),
+            on_air: self
+                .has_station()
+                .then(|| self.monitor.as_ref().map(Monitor::now).unwrap_or_default()),
         };
         let mut shared = lock(&self.snapshot);
         let changed = Snapshot {
@@ -730,9 +801,9 @@ impl Engine {
 }
 
 fn open_track(track: &Track) -> Result<TrackReader, OpenError> {
-    let path: &Path = track.path().ok_or_else(|| {
-        OpenError::Unsupported("online songs are not supported by this player".to_owned())
-    })?;
+    let path: &Path = track
+        .path()
+        .ok_or_else(|| OpenError::Unsupported("it is not a file".to_owned()))?;
     TrackReader::open(path)
 }
 

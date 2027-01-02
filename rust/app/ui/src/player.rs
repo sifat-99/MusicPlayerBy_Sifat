@@ -8,7 +8,7 @@ use zofio_core::{Repeat, Track};
 
 use crate::app::use_app;
 use crate::icon::{Glyph, Icon, IconButton};
-use crate::parts::{FavoriteButton, Picture, artist_name, clock};
+use crate::parts::{FavoriteButton, Picture, UNKNOWN_ARTIST, clock, icon_of};
 use crate::sheet::{Queue, Sheet, Spot};
 use crate::swipe::{Swipe, Way};
 
@@ -21,12 +21,18 @@ const WAVE_STEP: u32 = 48;
 #[component]
 fn Names() -> impl IntoView {
     let app = use_app();
+    let names = Memo::new(move |_| {
+        app.player.with(|now| {
+            let (title, artist) = now.names()?;
+            let artist = artist.unwrap_or(UNKNOWN_ARTIST);
+            Some((title.to_owned(), artist.to_owned()))
+        })
+    });
     move || {
-        app.track.get().map(|track| {
-            let artist = artist_name(&track);
+        names.get().map(|(title, artist)| {
             view! {
                 <span class="names">
-                    <span class="name" dir="auto">{track.title}</span>
+                    <span class="name" dir="auto">{title}</span>
                     <span class="by" dir="auto">{artist}</span>
                 </span>
             }
@@ -66,7 +72,15 @@ fn Wave() -> impl IntoView {
         let now = app.player.with(|now| now.position_ms as f64);
         dragged.get().unwrap_or(now)
     });
+    // A broadcast has no length, so the line has neither an end nor a handle.
+    let is_waiting = Memo::new(move |_| {
+        app.player
+            .with(|now| now.on_air.as_ref().is_some_and(|a| a.is_waiting))
+    });
     let part = move || {
+        if app.is_radio.get() {
+            return "100%".to_owned();
+        }
         let part = (position.get() / length.get() as f64).clamp(0.0, 1.0);
         format!("{:.3}%", part * 100.0)
     };
@@ -84,7 +98,8 @@ fn Wave() -> impl IntoView {
     view! {
         <div
             class="wave"
-            class:moving=app.playing
+            class:moving=move || app.playing.get() && !is_waiting.get()
+            class:live=app.is_radio
             class:dragged=move || dragged.get().is_some()
             style=("--part", part)
         >
@@ -107,6 +122,7 @@ fn Wave() -> impl IntoView {
                 min="0"
                 max=length
                 step="100"
+                disabled=app.is_radio
                 prop:value=position
                 on:input:target=move |event| dragged.set(Some(read(event.target().value())))
                 on:change:target=move |event| {
@@ -118,11 +134,19 @@ fn Wave() -> impl IntoView {
             />
         </div>
         <div class="times">
-            <span>{move || clock(position.get() as u64)}</span>
+            <span>
+                {move || match (app.is_radio.get(), app.playing.get(), is_waiting.get()) {
+                    (false, ..) => clock(position.get() as u64),
+                    (true, true, true) => "Connecting…".to_owned(),
+                    (true, true, false) => "Live".to_owned(),
+                    (true, false, _) => "Paused".to_owned(),
+                }}
+            </span>
             <span>
                 {move || {
                     let length = app.player.with(|now| now.duration_ms);
-                    length.map_or("--:--".to_owned(), clock)
+                    let unknown = if app.is_radio.get() { "Radio" } else { "--:--" };
+                    length.map_or(unknown.to_owned(), clock)
                 }}
             </span>
         </div>
@@ -268,7 +292,7 @@ pub fn PlayerScreen() -> impl IntoView {
                     </div>
                 </div>
                 <Wave />
-                <div class="player-buttons">
+                <div class="player-buttons" class:live=app.is_radio>
                     <IconButton
                         class="toggle"
                         icon=Icon::Shuffle
@@ -342,16 +366,21 @@ fn UpNext() -> impl IntoView {
     view! {
         <button class="up-next" on:click=move |_| app.sheet.set(Some(Sheet::Queue))>
             {move || {
-                let (title, artwork) = next
+                let (title, artwork, fallback) = next
                     .get()
                     .map_or(
-                        ("Nothing after this".to_owned(), None),
-                        |track| (track.title, track.artwork),
+                        ("Nothing after this".to_owned(), None, Icon::Note),
+                        |track| {
+                            let icon = icon_of(&track);
+                            (track.title, track.artwork, icon)
+                        },
                     );
                 view! {
-                    <Picture artwork size=120 />
+                    <Picture artwork fallback size=120 />
                     <span class="song-text">
-                        <span class="song-artist">"Up next"</span>
+                        <span class="song-artist">
+                            {if app.is_radio.get() { "Next station" } else { "Up next" }}
+                        </span>
                         <span class="song-title" dir="auto">{title}</span>
                     </span>
                 }

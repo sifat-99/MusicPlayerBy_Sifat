@@ -363,6 +363,26 @@ main {
   color: var(--soft);
 }
 
+.section-buttons {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.hint-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0 var(--gap);
+}
+
+.waiting {
+  color: var(--soft);
+  font-weight: 600;
+}
+
 .chips {
   flex: none;
   display: flex;
@@ -676,6 +696,16 @@ main {
 .stack .picture {
   z-index: 0;
   isolation: isolate;
+}
+
+/* Without a picture of its own, the second record is the front. */
+.stack .picture:not(:has(img))::before {
+  transform: none;
+}
+
+.stack .picture .glyph {
+  position: relative;
+  z-index: 1;
 }
 
 .stack:active .picture::before {
@@ -1502,6 +1532,11 @@ main {
   }
 }
 
+.wave.live .wave-dot,
+.wave.live input {
+  display: none;
+}
+
 .wave-dot {
   position: absolute;
   top: 50%;
@@ -1658,6 +1693,15 @@ main {
 .player-buttons .large .glyph {
   width: 2.5rem;
   height: 2.5rem;
+}
+
+/* A broadcast can neither be shuffled nor repeated. */
+.player-buttons.live {
+  justify-content: space-evenly;
+}
+
+.player-buttons.live .toggle {
+  display: none;
 }
 
 .toggle {
@@ -1859,6 +1903,21 @@ main {
   user-select: text;
 }
 
+.ask.tall {
+  flex-direction: column;
+}
+
+.ask.tall input {
+  flex: none;
+}
+
+.ask-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.6rem;
+}
+
 .minutes {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -1929,6 +1988,12 @@ main {
   text-align: center;
   box-shadow: 0 0.6rem 2rem oklch(0 0 0 / 0.4);
   animation: drop 0.5s var(--spring) both;
+}
+
+.notice.working {
+  background: oklch(0.34 calc(var(--chroma) * 0.7) var(--hue));
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
 }
 
 .notice.error {
@@ -2056,6 +2121,7 @@ main {
 
 .actions {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: 0.5rem;
   padding: 0.6rem 0;

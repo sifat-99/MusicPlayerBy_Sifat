@@ -29,5 +29,7 @@ kotlin {
 
 dependencies {
     implementation("androidx.appcompat:appcompat:1.7.1")
+    // Lets the user log in with the phone's Google account.
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
     implementation(project(":tauri-android"))
 }

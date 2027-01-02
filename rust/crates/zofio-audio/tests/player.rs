@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use common::{LEN, RATE, fixture, worst_error};
+use common::{LEFT_HZ, LEN, RATE, fixture, strength, worst_error, write_wav};
 use zofio_audio::output::{Feed, OutputDevice};
-use zofio_audio::{Event, Player, Snapshot, Status};
+use zofio_audio::{Broadcast, Event, OpenStation, Player, Snapshot, Status};
 use zofio_core::{Repeat, Session, Source, Track};
 
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -51,17 +51,24 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with_stations(Arc::new(|_| Err("no radio here".to_owned())))
+    }
+
+    fn with_stations(open_station: OpenStation) -> Self {
         let speaker = Speaker::default();
         let handle = speaker.clone();
-        let (player, events) = Player::with_output(Box::new(move |feed| {
-            if handle.unplugged.load(Ordering::SeqCst) {
-                return Err("nothing plugged in".to_owned());
-            }
-            *handle.feed.lock().unwrap() = Some(feed);
-            handle.opened.fetch_add(1, Ordering::SeqCst);
-            handle.broken.store(false, Ordering::SeqCst);
-            Ok(Box::new(FakeDevice(handle.clone())) as Box<dyn OutputDevice>)
-        }));
+        let (player, events) = Player::with(
+            Box::new(move |feed| {
+                if handle.unplugged.load(Ordering::SeqCst) {
+                    return Err("nothing plugged in".to_owned());
+                }
+                *handle.feed.lock().unwrap() = Some(feed);
+                handle.opened.fetch_add(1, Ordering::SeqCst);
+                handle.broken.store(false, Ordering::SeqCst);
+                Ok(Box::new(FakeDevice(handle.clone())) as Box<dyn OutputDevice>)
+            }),
+            open_station,
+        );
         Self {
             player,
             events,
@@ -493,4 +500,164 @@ fn losing_the_sound_device() {
     rig.player.resume();
     rig.wait("playing", |now| now.status == Status::Playing);
     assert_tone(&rig.hear(frames(0.2)), frames(0.7));
+}
+
+// --- Radio ---
+
+fn station(name: &str) -> Track {
+    let url = format!("http://{name}.test/");
+    Track::new(Source::Station { url }, name)
+}
+
+/// Stations that send the test tone for so many seconds, and then hang up. Also counts how
+/// often somebody connects.
+fn broadcasts(secs: f64) -> (OpenStation, Arc<AtomicUsize>) {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("tone.wav");
+    write_wav(&path, RATE, 0, frames(secs));
+    let tone = std::fs::read(path).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let open = move |url: &str| {
+        let call = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        if url.contains("gone") {
+            return Err("nobody is there".to_owned());
+        }
+        Ok(Broadcast {
+            sound: Box::new(std::io::Cursor::new(tone.clone())),
+            mime: Some("audio/wav".to_owned()),
+            title: Arc::new(Mutex::new(Some(format!("Song {call}")))),
+        })
+    };
+    (Arc::new(open), calls)
+}
+
+/// Listens at twice the normal speed until something happens. Returns what was heard.
+///
+/// Broadcasts need the time that passes, and say what they do only while somebody listens.
+fn listen(rig: &Rig, what: &str, done: impl Fn(&Snapshot, usize) -> bool) -> Vec<f32> {
+    let start = Instant::now();
+    let mut heard = Vec::new();
+    while !done(&rig.player.snapshot(), heard.len() / 2) {
+        assert!(start.elapsed() < 2 * PATIENCE, "waited for {what}");
+        let is_open = rig.speaker.feed.lock().unwrap().is_some();
+        if is_open {
+            heard.extend(rig.hear(frames(0.01)));
+        }
+        sleep(Duration::from_millis(5));
+    }
+    heard
+}
+
+fn is_heard(now: &Snapshot, _: usize) -> bool {
+    now.on_air.as_ref().is_some_and(|air| !air.is_waiting)
+}
+
+#[test]
+fn a_station_plays_until_it_is_paused_and_then_connects_again() {
+    let (open, calls) = broadcasts(60.0);
+    let rig = Rig::with_stations(open);
+    rig.player.play(vec![station("one"), station("two")], 0);
+    listen(&rig, "the sound", is_heard);
+    let now = rig.player.snapshot();
+    assert_eq!((now.status, now.duration), (Status::Playing, None));
+    assert_eq!(now.on_air.unwrap().title.as_deref(), Some("Song 1"));
+    // The first third of a second may still be silence from before the sound came.
+    listen(&rig, "the silence to pass", |_, count| count >= frames(0.5));
+    let heard = listen(&rig, "a second", |_, count| count >= frames(1.0));
+    let loudness = strength(&heard, RATE, LEFT_HZ);
+    assert!((loudness - 0.3).abs() < 0.01, "{loudness}");
+    assert!(rig.player.snapshot().position > Duration::from_secs(1));
+
+    // Neither seeking nor speed makes sense here.
+    rig.player.seek(Duration::from_secs(20));
+    rig.player.set_speed(2.0);
+    rig.settle();
+    let now = rig.player.snapshot();
+    assert!(now.position < Duration::from_secs(5), "{now:?}");
+    assert_eq!((now.speed, calls.load(Ordering::SeqCst)), (1.0, 1));
+
+    rig.player.pause();
+    let now = rig.wait("paused", |now| now.status == Status::Paused);
+    assert_eq!(now.on_air.unwrap().title, None);
+    rig.hear(FADE);
+    assert!(rig.hear(4000).iter().all(|&sample| sample == 0.0));
+    rig.settle();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    rig.player.resume();
+    rig.wait("playing", |now| now.status == Status::Playing);
+    listen(&rig, "the sound again", is_heard);
+    let now = rig.player.snapshot();
+    assert_eq!(now.on_air.unwrap().title.as_deref(), Some("Song 2"));
+
+    rig.player.next();
+    let now = rig.wait("the next station", |now| now.index == Some(1));
+    assert_eq!(now.status, Status::Playing);
+    // The user's own songs go on at the speed that was chosen for them.
+    rig.player.play(both().to_vec(), 0);
+    let now = rig.wait("a song", |now| {
+        now.on_air.is_none() && now.duration.is_some()
+    });
+    assert_eq!(now.speed, 2.0);
+}
+
+#[test]
+fn a_station_that_hangs_up_is_called_again_before_anybody_notices() {
+    let (open, calls) = broadcasts(3.0);
+    let rig = Rig::with_stations(open);
+    rig.player.play(vec![station("one")], 0);
+    listen(&rig, "the sound", is_heard);
+    listen(&rig, "the silence to pass", |_, count| count >= frames(0.5));
+    let heard = listen(&rig, "both calls", |_, count| count >= frames(4.0));
+    // The second call does not begin where the first one broke off, but there is no silence.
+    let is_loud = |part: &[f32]| part.iter().any(|sample| sample.abs() > 0.1);
+    assert!(heard.chunks(2 * frames(0.01)).all(is_loud));
+    let now = rig.player.snapshot();
+    assert_eq!(
+        (now.status, calls.load(Ordering::SeqCst)),
+        (Status::Playing, 2)
+    );
+}
+
+#[test]
+fn a_station_that_is_gone_is_reported_and_stays_chosen() {
+    let (open, calls) = broadcasts(3.0);
+    let rig = Rig::with_stations(open);
+    rig.player.play(vec![station("gone"), station("two")], 0);
+    rig.wait("playing", |now| now.status == Status::Playing);
+    let has_ended = |now: &Snapshot, _| now.status != Status::Playing;
+    let silence = listen(&rig, "the station to be given up", has_ended);
+    assert!(silence.iter().all(|&sample| sample == 0.0));
+    let event = rig.wait_event(|event| matches!(event, Event::TrackFailed { .. }));
+    let Event::TrackFailed { track, reason } = event else {
+        unreachable!()
+    };
+    assert_eq!(track.title, "gone");
+    assert!(reason.contains("nobody is there"), "{reason}");
+    let now = rig.player.snapshot();
+    assert_eq!((now.status, now.index), (Status::Paused, Some(0)));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_station_from_last_time_waits_for_the_user() {
+    let (open, calls) = broadcasts(30.0);
+    let rig = Rig::with_stations(open);
+    let mut queue = zofio_core::Queue::default();
+    queue.play(vec![station("one")], 0, 1);
+    rig.player.restore(Session {
+        queue,
+        position_ms: 9000,
+        duration_ms: None,
+        speed: 1.0,
+        pitch: 1.0,
+    });
+    rig.wait("the station", |now| now.status == Status::Paused);
+    rig.settle();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    rig.player.resume();
+    let now = rig.wait("playing", |now| now.status == Status::Playing);
+    assert_eq!(now.position, Duration::ZERO);
+    rig.settle();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

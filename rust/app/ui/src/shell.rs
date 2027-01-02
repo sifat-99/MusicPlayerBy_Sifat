@@ -7,10 +7,11 @@ use crate::app::{App, OpenPage, Page, Tab, use_app};
 use crate::home::HomePage;
 use crate::icon::{Glyph, Icon};
 use crate::pages::{
-    AlbumPage, AlbumsPage, ArtistPage, ArtistsPage, FavoritesPage, FolderPage, FoldersPage,
-    GenrePage, LibraryPage, MixPage, PlaylistPage, RecentPage, SongsPage,
+    AccountPlaylistPage, AlbumPage, AlbumsPage, ArtistPage, ArtistsPage, FavoritesPage, FolderPage,
+    FoldersPage, GenrePage, LibraryPage, MixPage, PlaylistPage, RecentPage, SongsPage,
 };
 use crate::player::{Deck, PlayerScreen};
+use crate::radio::RadioPage;
 use crate::search::SearchPage;
 use crate::settings::{EffectsPage, SettingsPage};
 use crate::sheet::SheetView;
@@ -68,6 +69,18 @@ pub fn Shell() -> impl IntoView {
                         }
                     })
             }}
+            // It may take a while, so it must not be in front of YouTube's player.
+            <Show when=move || {
+                app.progress.with(Option::is_some) && app.notice.with(Option::is_none)
+                    && !app.player_open.get()
+            }>
+                <p class="notice working">
+                    {move || {
+                        let now = app.progress.get().unwrap_or_default();
+                        format!("Finding the songs: {} of {}", now.done, now.total)
+                    }}
+                </p>
+            </Show>
         </div>
     }
 }
@@ -192,6 +205,8 @@ fn PageView(page: Page) -> impl IntoView {
     match page {
         Page::Genre(genre) => view! { <GenrePage genre /> }.into_any(),
         Page::Mix(mix) => view! { <MixPage mix /> }.into_any(),
+        Page::AccountPlaylist(list) => view! { <AccountPlaylistPage list /> }.into_any(),
+        Page::Radio(choice) => view! { <RadioPage choice /> }.into_any(),
         Page::Favorites => view! { <FavoritesPage /> }.into_any(),
         Page::Recent => view! { <RecentPage /> }.into_any(),
         Page::Playlist(id) => view! { <PlaylistPage id /> }.into_any(),

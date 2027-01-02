@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use zofio_core::youtube::{Genre, Mix, Shelf};
+use zofio_core::ipc::OnlineSongs;
+use zofio_core::youtube::{Genre, Mix, OnlinePlaylist, Shelf};
 use zofio_core::{Artwork, Favorites, Track, TrackKey, folder, library};
 
+use crate::account::{AccountRows, icon_of};
 use crate::app::{App, Loading, Page, Songs, use_app};
 use crate::home::Mixes;
 use crate::icon::{Glyph, Icon, IconButton};
@@ -57,7 +59,7 @@ pub fn Card(
 
 /// A row that opens a page.
 #[component]
-fn GroupRow(
+pub fn GroupRow(
     title: String,
     detail: String,
     artwork: Option<Artwork>,
@@ -153,23 +155,39 @@ pub fn LibraryPage() -> impl IntoView {
             <div class="tiles">
                 {tile(Icon::Heart, "Favorites", Page::Favorites, favorites)}
                 {tile(Icon::History, "Played lately", Page::Recent, recent)}
+                {tile(
+                    Icon::Radio,
+                    "Radio",
+                    Page::Radio(0),
+                    Signal::stored("Live stations".to_owned()),
+                )}
             </div>
             <div class="section">
                 <h2>"Playlists"</h2>
-                <button
-                    class="chip"
-                    on:click=move |_| app.sheet.set(Some(Sheet::NewPlaylist(Vec::new())))
-                >
-                    <Glyph icon=Icon::Add />
-                    "New"
-                </button>
+                <span class="section-buttons">
+                    <button
+                        class="chip"
+                        on:click=move |_| app.sheet.set(Some(Sheet::FromYoutube))
+                    >
+                        "From YouTube"
+                    </button>
+                    <button
+                        class="chip"
+                        on:click=move |_| app.sheet.set(Some(Sheet::NewPlaylist(Vec::new())))
+                    >
+                        <Glyph icon=Icon::Add />
+                        "New"
+                    </button>
+                </span>
             </div>
             <Show when=move || app.playlists.with(|playlists| playlists.is_empty())>
                 <p class="hint">
-                    "Collect songs in lists of your own: press the three dots next to a song."
+                    "Collect songs in lists of your own: press the three dots next to a song. "
+                    "Or save a playlist from YouTube with its link."
                 </p>
             </Show>
             {playlists}
+            <AccountRows />
             <div class="section">
                 <h2>"On this device"</h2>
             </div>
@@ -202,9 +220,12 @@ fn SongsOf(
     #[prop(optional, into)]
     problem: Signal<Option<Option<String>>>,
     #[prop(optional, into)] on_retry: Option<Callback<()>>,
-    /// The user's own playlist with these songs.
-    #[prop(optional)]
+    /// The user's own playlist with these songs, if they may change it.
+    #[prop(optional_no_strip)]
     playlist: Option<i64>,
+    /// Something to know about the songs.
+    #[prop(optional, into)]
+    note: Signal<Option<String>>,
     /// A cover to show before the songs are there.
     #[prop(optional_no_strip)]
     cover: Option<Artwork>,
@@ -238,6 +259,7 @@ fn SongsOf(
                     </div>
                     <h1 dir="auto">{title}</h1>
                     <p>{move || count(songs.with(|songs| songs.len()), "song")}</p>
+                    {move || note.get().map(|note| view! { <p class="list-note">{note}</p> })}
                     <div class="list-buttons">
                         <button
                             class="button"
@@ -341,6 +363,53 @@ pub fn MixPage(mix: Mix) -> impl IntoView {
     }
 }
 
+/// One of the user's playlists on YouTube.
+#[component]
+pub fn AccountPlaylistPage(list: OnlinePlaylist) -> impl IntoView {
+    let app = use_app();
+    let found = RwSignal::new(Loading::<OnlineSongs>::Waiting);
+    let icon = icon_of(&list);
+    let id = StoredValue::new(list.id);
+    let load = move |again| app.load_account_playlist(&id.get_value(), again, found);
+    load(false);
+    let songs = Memo::new(move |_| {
+        found.with(|found| match found {
+            Loading::Done(found) => Songs::new(found.songs.clone()),
+            _ => Songs::default(),
+        })
+    });
+    let note = Signal::derive(move || {
+        found.with(|found| match found {
+            Loading::Done(found) if found.is_unfinished => {
+                Some("Some songs are still missing. Try again later.".to_owned())
+            }
+            Loading::Done(found) if found.left_out > 0 => Some(format!(
+                "{} without a song on YouTube Music",
+                count(found.left_out, "video")
+            )),
+            _ => None,
+        })
+    });
+    view! {
+        <SongsOf
+            title=Signal::stored(list.title)
+            songs
+            icon
+            empty="There is no music in this playlist"
+            problem=problem_of(found)
+            on_retry=Callback::new(move |()| load(true))
+            cover=list.artwork
+            note
+        >
+            <IconButton
+                icon=Icon::Refresh
+                label="Look for changes"
+                on_press=move || load(true)
+            />
+        </SongsOf>
+    }
+}
+
 #[component]
 pub fn GenrePage(genre: Genre) -> impl IntoView {
     let app = use_app();
@@ -406,6 +475,10 @@ pub fn PlaylistPage(id: i64) -> impl IntoView {
         app.playlists
             .with(|playlists| playlists.iter().find(|list| list.id == id).cloned())
     });
+    // The songs of a playlist that follows one on YouTube are changed there.
+    let online_id = playlist.with_untracked(|list| list.as_ref()?.online_id.clone());
+    let own = online_id.is_none().then_some(id);
+    let online_id = StoredValue::new(online_id);
     let title = Memo::new(move |_| {
         playlist.with(|playlist| {
             playlist
@@ -428,8 +501,22 @@ pub fn PlaylistPage(id: i64) -> impl IntoView {
             songs
             icon=Icon::Library
             empty="No songs yet. Press the three dots next to a song, then \"Add to a playlist\"."
-            playlist=id
+            playlist=own
         >
+            <Show when=move || online_id.with_value(Option::is_some)>
+                <IconButton
+                    icon=Icon::Refresh
+                    label="Look for changes on YouTube"
+                    on_press=move || {
+                        if let Some(id) = online_id.get_value()
+                            && !app.is_saving.get_untracked()
+                        {
+                            app.tell("Looking for changes…", false);
+                            app.save_online_playlist(id);
+                        }
+                    }
+                />
+            </Show>
             <IconButton
                 icon=Icon::Edit
                 label="Rename"

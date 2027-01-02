@@ -11,8 +11,11 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
+import androidx.activity.result.ActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.appcompat.app.AppCompatActivity
 import app.tauri.PermissionState
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.Permission
@@ -23,6 +26,12 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.ClearTokenRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
+import com.google.android.gms.common.api.Scope
 import kotlin.concurrent.thread
 
 @InvokeArg
@@ -41,11 +50,23 @@ internal class NowPlaying {
     var positionMs: Long = 0
     var durationMs: Long? = null
     var speed: Double = 1.0
+    var live: Boolean = false
 
     companion object {
         const val STOPPED = "stopped"
         const val PLAYING = "playing"
     }
+}
+
+@InvokeArg
+internal class GoogleAccessArgs {
+    lateinit var permission: String
+    var asks: Boolean = false
+}
+
+@InvokeArg
+internal class ForgetGoogleAccessArgs {
+    lateinit var access: String
 }
 
 private const val AUDIO = "audio"
@@ -141,6 +162,67 @@ class MobilePlugin(private val activity: Activity) : Plugin(activity) {
         activity.moveTaskToBack(true)
         invoke.resolve()
     }
+
+    // --- Google ---
+
+    private val google by lazy { Identity.getAuthorizationClient(activity) }
+
+    @Command
+    fun googleAccess(invoke: Invoke) {
+        val args = invoke.parseArgs(GoogleAccessArgs::class.java)
+        val request = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope(args.permission)))
+            .build()
+        google.authorize(request)
+            .addOnSuccessListener { result ->
+                val question = result.pendingIntent
+                when {
+                    !result.hasResolution() -> invoke.answer(result.accessToken)
+                    args.asks && question != null -> {
+                        val sender = IntentSenderRequest.Builder(question.intentSender).build()
+                        startIntentSenderForResult(invoke, sender, "googleAnswered")
+                    }
+                    else -> invoke.answer(null)
+                }
+            }
+            .addOnFailureListener { invoke.reject(explain(it)) }
+    }
+
+    @ActivityCallback
+    fun googleAnswered(invoke: Invoke, result: ActivityResult) {
+        try {
+            val answer = google.getAuthorizationResultFromIntent(result.data)
+            invoke.answer(answer.accessToken)
+        } catch (error: ApiException) {
+            invoke.reject(explain(error))
+        }
+    }
+
+    @Command
+    fun forgetGoogleAccess(invoke: Invoke) {
+        val access = invoke.parseArgs(ForgetGoogleAccessArgs::class.java).access
+        google.clearToken(ClearTokenRequest.builder().setToken(access).build())
+            .addOnSuccessListener { invoke.resolve() }
+            .addOnFailureListener { invoke.reject(explain(it)) }
+    }
+
+    private fun Invoke.answer(access: String?) {
+        val data = JSObject()
+        access?.let { data.put("access", it) }
+        resolve(data)
+    }
+
+    private fun explain(error: Exception): String =
+        when ((error as? ApiException)?.statusCode) {
+            CommonStatusCodes.CANCELED -> "The login was cancelled."
+            CommonStatusCodes.NETWORK_ERROR ->
+                "Google cannot be reached. Check your internet connection."
+            CommonStatusCodes.DEVELOPER_ERROR ->
+                "Google does not know this app yet. Add an Android client to your Google project."
+            CommonStatusCodes.API_NOT_CONNECTED ->
+                "This phone has no Google services, so you cannot log in."
+            else -> "Google refused this: ${error.message}"
+        }
 
     override fun onResume(activity: AppCompatActivity) = send("shown")
 

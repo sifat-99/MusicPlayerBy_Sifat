@@ -42,6 +42,7 @@ pub fn state(player: &Player) -> PlayerState {
         queue_revision: now.queue_revision,
         place: now.place,
         queue_length: player.queue_length(),
+        on_air: now.on_air,
     }
 }
 
@@ -53,6 +54,9 @@ pub fn report(app: AppHandle, player_events: Receiver<Event>) {
         let mut last = (std::time::Instant::now(), PlayerState::default());
         loop {
             let error = match player_events.recv_timeout(POSITION_INTERVAL) {
+                Ok(Event::TrackFailed { track, reason }) if track.is_station() => {
+                    Some(format!("{}: {reason}", track.title))
+                }
                 Ok(Event::TrackFailed { track, reason }) => {
                     Some(format!("Skipped {}: {reason}", track.title))
                 }

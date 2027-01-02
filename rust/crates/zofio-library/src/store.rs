@@ -47,6 +47,13 @@ const MIGRATIONS: &[&str] = &[
         tracks TEXT NOT NULL             -- JSON
     ) STRICT;
 ",
+    "
+    ALTER TABLE playlists ADD COLUMN online_id TEXT;
+    CREATE TABLE song_versions (         -- which song a video on YouTube shows
+        video TEXT PRIMARY KEY,
+        track TEXT                       -- JSON, or NULL if there is no such song
+    ) STRICT;
+",
 ];
 
 /// Songs that were not played for the longest time are forgotten beyond this number.
@@ -243,9 +250,18 @@ impl Store {
 
     /// The songs played last, newest first.
     pub fn recent(&self, count: usize) -> Result<Vec<Track>, StoreError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT track FROM history ORDER BY last_play DESC LIMIT ?1")?;
+        self.history("last_play DESC", count)
+    }
+
+    /// The songs played most often.
+    pub fn most_played(&self, count: usize) -> Result<Vec<Track>, StoreError> {
+        self.history("plays DESC, last_play DESC", count)
+    }
+
+    fn history(&self, order: &str, count: usize) -> Result<Vec<Track>, StoreError> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT track FROM history ORDER BY {order} LIMIT ?1"
+        ))?;
         let mut rows = statement.query([i64::try_from(count).unwrap_or(i64::MAX)])?;
         let mut tracks = Vec::new();
         while let Some(row) = rows.next()? {
@@ -254,11 +270,43 @@ impl Store {
         Ok(tracks)
     }
 
+    /// The songs that videos on YouTube show, by the videos' ids.
+    pub fn song_versions(&self) -> Result<HashMap<String, Option<Track>>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT video, track FROM song_versions")?;
+        let mut rows = statement.query([])?;
+        let mut versions = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let track: Option<String> = row.get(1)?;
+            let track = track
+                .map(|track| serde_json::from_str(&track))
+                .transpose()?;
+            versions.insert(row.get(0)?, track);
+        }
+        Ok(versions)
+    }
+
+    pub fn add_song_versions(
+        &mut self,
+        versions: &HashMap<String, Option<Track>>,
+    ) -> Result<(), StoreError> {
+        self.write(|transaction| {
+            let mut statement = transaction
+                .prepare("INSERT OR REPLACE INTO song_versions (video, track) VALUES (?1, ?2)")?;
+            for (video, track) in versions {
+                let track = track.as_ref().map(serde_json::to_string).transpose()?;
+                statement.execute(params![video, track])?;
+            }
+            Ok(())
+        })
+    }
+
     /// The user's playlists, oldest first.
     pub fn playlists(&self) -> Result<Vec<Playlist>, StoreError> {
         let mut statement = self
             .connection
-            .prepare("SELECT id, name, tracks FROM playlists ORDER BY id")?;
+            .prepare("SELECT id, name, tracks, online_id FROM playlists ORDER BY id")?;
         let mut rows = statement.query([])?;
         let mut playlists = Vec::new();
         while let Some(row) = rows.next()? {
@@ -266,15 +314,22 @@ impl Store {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 tracks: serde_json::from_str(&row.get::<_, String>(2)?)?,
+                online_id: row.get(3)?,
             });
         }
         Ok(playlists)
     }
 
-    pub fn add_playlist(&mut self, name: &str, tracks: &[Track]) -> Result<(), StoreError> {
+    /// `online_id` is the playlist on YouTube that this one follows.
+    pub fn add_playlist(
+        &mut self,
+        name: &str,
+        tracks: &[Track],
+        online_id: Option<&str>,
+    ) -> Result<(), StoreError> {
         self.connection.execute(
-            "INSERT INTO playlists (name, tracks) VALUES (?1, ?2)",
-            params![name, serde_json::to_string(tracks)?],
+            "INSERT INTO playlists (name, tracks, online_id) VALUES (?1, ?2, ?3)",
+            params![name, serde_json::to_string(tracks)?, online_id],
         )?;
         Ok(())
     }

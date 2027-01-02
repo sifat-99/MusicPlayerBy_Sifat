@@ -15,6 +15,8 @@ pub enum Source {
     MediaStore { id: i64, path: Option<String> },
     /// A YouTube video.
     Online { video_id: String },
+    /// A radio station.
+    Station { url: String },
 }
 
 /// Stable identity of a track, safe to store in the database.
@@ -91,18 +93,29 @@ impl Track {
             Source::File { path } => format!("file:{path}"),
             Source::MediaStore { id, .. } => format!("media:{id}"),
             Source::Online { video_id } => format!("yt:{video_id}"),
+            Source::Station { url } => format!("radio:{url}"),
         })
     }
 
+    /// Whether YouTube's player plays it, and not the app itself.
     pub fn is_online(&self) -> bool {
         matches!(self.source, Source::Online { .. })
+    }
+
+    pub fn is_station(&self) -> bool {
+        matches!(self.source, Source::Station { .. })
+    }
+
+    /// Whether both can be in one queue.
+    pub fn goes_with(&self, other: &Self) -> bool {
+        (self.is_online(), self.is_station()) == (other.is_online(), other.is_station())
     }
 
     pub fn path(&self) -> Option<&Path> {
         match &self.source {
             Source::File { path } => Some(Path::new(path)),
             Source::MediaStore { path, .. } => path.as_deref().map(Path::new),
-            Source::Online { .. } => None,
+            Source::Online { .. } | Source::Station { .. } => None,
         }
     }
 

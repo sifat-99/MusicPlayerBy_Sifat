@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use leptos::prelude::*;
 use zofio_core::Track;
-use zofio_core::ipc::{PlayerCommand, QueueEntry};
+use zofio_core::ipc::{GoogleClient, OutsidePage, PlayerCommand, QueueEntry};
 
 use crate::app::{App, Page, use_app};
 use crate::icon::{Glyph, Icon, IconButton};
-use crate::parts::{Picture, SongRow, VirtualList, artist_name, count};
+use crate::parts::{Picture, SongRow, VirtualList, artist_name, count, icon_of};
 use crate::swipe::{Swipe, Way};
 
 /// How long a sheet takes to leave. Also in `style.css`.
@@ -29,6 +29,10 @@ pub enum Sheet {
     AddTo(Vec<Track>),
     /// Asks for the name of a new playlist with these songs.
     NewPlaylist(Vec<Track>),
+    /// Asks for the link to a playlist on YouTube.
+    FromYoutube,
+    /// Asks for what Google calls this app.
+    GoogleClient,
     Rename(i64, String),
     Delete(i64, String),
     Sleep,
@@ -111,6 +115,8 @@ pub fn SheetView() -> impl IntoView {
                             }
                                 .into_any()
                         }
+                        Sheet::FromYoutube => view! { <FromYoutube /> }.into_any(),
+                        Sheet::GoogleClient => view! { <AskClient /> }.into_any(),
                         Sheet::Rename(id, name) => {
                             let on_name = move |name| {
                                 app.change_playlist(id, |playlist| playlist.name = name);
@@ -155,6 +161,7 @@ fn Action(
 fn SongMenu(song: Track, spot: Spot) -> impl IntoView {
     let app = use_app();
     let is_online = song.is_online();
+    let is_station = song.is_station();
     let is_favorite = app.is_favorite(&song.key());
     let is_current = app.current.get_untracked() == Some(song.key());
     let give = move |song: &Track, act: fn(App, Track)| {
@@ -175,14 +182,14 @@ fn SongMenu(song: Track, spot: Spot) -> impl IntoView {
     let device_artist = song.artist.clone();
     view! {
         <div class="sheet-song">
-            <Picture artwork=song.artwork.clone() />
+            <Picture artwork=song.artwork.clone() fallback=icon_of(&song) />
             <span class="song-text">
                 <span class="song-title" dir="auto">{song.title.clone()}</span>
                 <span class="song-artist" dir="auto">{artist_name(&song)}</span>
             </span>
         </div>
         <div class="actions-list">
-            {(spot != Spot::Player)
+            {(spot != Spot::Player && !is_station)
                 .then(|| {
                     view! {
                         <Action icon=Icon::PlayNext text="Play next" on_press=next />
@@ -194,7 +201,17 @@ fn SongMenu(song: Track, spot: Spot) -> impl IntoView {
                 text=if is_favorite { "Remove from favorites" } else { "Add to favorites" }
                 on_press=favorite
             />
-            <Action icon=Icon::PutInList text="Add to a playlist" on_press=add stays=true />
+            {(!is_station)
+                .then(|| {
+                    view! {
+                        <Action
+                            icon=Icon::PutInList
+                            text="Add to a playlist"
+                            on_press=add
+                            stays=true
+                        />
+                    }
+                })}
             {(is_online && !(is_current && spot == Spot::Player))
                 .then(|| {
                     view! {
@@ -215,7 +232,7 @@ fn SongMenu(song: Track, spot: Spot) -> impl IntoView {
                         />
                     }
                 })}
-            {(!is_online)
+            {(!is_online && !is_station)
                 .then(|| {
                     view! {
                         <Action
@@ -256,7 +273,7 @@ fn SongMenu(song: Track, spot: Spot) -> impl IntoView {
                             stays=true
                         />
                         // YouTube's player has a menu of its own for the speed.
-                        {(!is_online)
+                        {(!is_online && !is_station)
                             .then(|| {
                                 view! {
                                     <Action
@@ -283,6 +300,7 @@ fn AddTo(songs: Vec<Track>) -> impl IntoView {
         move || {
             let playlists = app.playlists.get().into_iter().rev();
             playlists
+                .filter(|playlist| playlist.online_id.is_none())
                 .map(|playlist| {
                     let songs = songs.clone();
                     let add = move || {
@@ -352,6 +370,112 @@ fn AskName(
             <button class="button" type="submit" disabled=is_empty>
                 {action}
             </button>
+        </form>
+    }
+}
+
+/// Saves a playlist from YouTube. No login is needed for it.
+#[component]
+fn FromYoutube() -> impl IntoView {
+    let app = use_app();
+    let link = RwSignal::new(String::new());
+    let input = NodeRef::<leptos::html::Input>::new();
+    Effect::new(move || {
+        if let Some(input) = input.get() {
+            let _ = input.focus();
+        }
+    });
+    let is_empty = move || link.with(|link| link.trim().is_empty());
+    view! {
+        <h2>"A playlist from YouTube"</h2>
+        <p class="sheet-note">
+            "In YouTube or YouTube Music, open a playlist, press Share and copy the link. "
+            "It works with every playlist that is public or unlisted."
+        </p>
+        <form
+            class="ask"
+            on:submit=move |event| {
+                event.prevent_default();
+                if !is_empty() && !app.is_saving.get_untracked() {
+                    app.save_online_playlist(link.get_untracked());
+                }
+            }
+        >
+            <input
+                type="text"
+                inputmode="url"
+                node_ref=input
+                aria-label="Link"
+                placeholder="Paste the link here"
+                autocomplete="off"
+                autocapitalize="off"
+                spellcheck="false"
+                bind:value=link
+            />
+            <button
+                class="button"
+                type="submit"
+                disabled=move || is_empty() || app.is_saving.get()
+            >
+                {move || if app.is_saving.get() { "Saving…" } else { "Save" }}
+            </button>
+        </form>
+    }
+}
+
+/// Asks for what every user gets from Google for their own copy of the app.
+#[component]
+fn AskClient() -> impl IntoView {
+    let app = use_app();
+    let (id, secret) = app.typed_client;
+    let is_ready = move || {
+        let has_text = |text: RwSignal<String>| text.with(|text| !text.trim().is_empty());
+        has_text(id) && has_text(secret)
+    };
+    view! {
+        <h2>"Connect ZOFIO with Google"</h2>
+        <p class="sheet-note">
+            "Needed once. On Google's website, make a project for personal use, choose "
+            "\"Desktop app\", and copy the two texts that it shows. They stay on this computer."
+        </p>
+        <form
+            class="ask tall"
+            on:submit=move |event| {
+                event.prevent_default();
+                if is_ready() {
+                    app.sheet.set(None);
+                    let (id, secret) = (id.get_untracked(), secret.get_untracked());
+                    app.log_in(Some(GoogleClient { id, secret }));
+                }
+            }
+        >
+            <input
+                type="text"
+                aria-label="Client ID"
+                placeholder="Client ID"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value=id
+            />
+            <input
+                type="password"
+                aria-label="Client secret"
+                placeholder="Client secret"
+                autocomplete="off"
+                bind:value=secret
+            />
+            <span class="ask-buttons">
+                <button
+                    class="button quiet"
+                    type="button"
+                    on:click=move |_| app.open_outside(OutsidePage::GoogleProject)
+                >
+                    "Open Google's website"
+                </button>
+                <button class="button" type="submit" disabled=move || !is_ready()>
+                    "Log in"
+                </button>
+            </span>
         </form>
     }
 }
@@ -435,8 +559,10 @@ pub fn Queue() -> impl IntoView {
     view! {
         <div class="queue" aria-label="Up next">
             <header>
-                <h2>"Up next"</h2>
-                <IconButton icon=Icon::PutInList label="Save as a playlist" on_press=save />
+                <h2>{move || if app.is_radio.get() { "Stations" } else { "Up next" }}</h2>
+                <Show when=move || !app.is_radio.get()>
+                    <IconButton icon=Icon::PutInList label="Save as a playlist" on_press=save />
+                </Show>
             </header>
             <VirtualList
                 items=app.queue

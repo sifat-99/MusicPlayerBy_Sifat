@@ -41,7 +41,7 @@ impl Favorites {
         &self.tracks
     }
 
-    /// Favorites that can be played now: every online one, plus local ones still in
+    /// Favorites that can be played now: every one from the internet, plus local ones still in
     /// `library`, using the library's up-to-date details.
     pub fn available<'a>(&'a self, library: &'a [Track]) -> Vec<&'a Track> {
         let library: HashMap<TrackKey, &Track> =
@@ -49,7 +49,7 @@ impl Favorites {
         self.tracks
             .iter()
             .filter_map(|favorite| {
-                if favorite.is_online() {
+                if favorite.is_online() || favorite.is_station() {
                     Some(favorite)
                 } else {
                     library.get(&favorite.key()).copied()

@@ -82,10 +82,11 @@ pub fn update(app: &AppHandle, now: &PlayerState) {
                     Some(url.to_string())
                 }
             });
+            let names = now.names();
             // Nothing useful can be done if the system refuses.
             let _ = controls.set_metadata(MediaMetadata {
-                title: track.map(|track| track.title.as_str()),
-                artist: track.and_then(|track| track.artist.as_deref()),
+                title: names.map(|(title, _)| title),
+                artist: names.and_then(|(_, artist)| artist),
                 album: track.and_then(|track| track.album.as_deref()),
                 cover_url: cover.as_deref(),
                 duration: now.duration_ms.map(Duration::from_millis),

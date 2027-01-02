@@ -12,9 +12,12 @@ use zofio_core::{Artwork, Source, Track};
 const PICTURE_WIDTH: u64 = 226;
 /// What YouTube Music calls a song that the label has delivered as sound.
 const SONG: &str = "MUSIC_VIDEO_TYPE_ATV";
-/// What it calls an official music video. Everything else is a podcast, a film, or something
-/// that a user has uploaded.
+/// What it calls an official music video.
 const MUSIC_VIDEO: &str = "MUSIC_VIDEO_TYPE_OMV";
+/// What it calls a video that a user has uploaded, or that somebody else owns the music of.
+/// Everything else is a podcast or a film.
+const UPLOAD: &str = "MUSIC_VIDEO_TYPE_UGC";
+const OTHER_MUSIC: &str = "MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC";
 
 /// The songs or the music videos in a list.
 pub fn tracks(answer: &Value, kind: SearchKind) -> Vec<Track> {
@@ -25,20 +28,67 @@ pub fn tracks(answer: &Value, kind: SearchKind) -> Vec<Track> {
         .collect()
 }
 
+/// Something in a playlist that may be music.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    Song(Track),
+    /// An official music video.
+    MusicVideo(Track),
+    /// Uploaded by anybody. It may well contain a song.
+    Upload(Track),
+}
+
+fn entry(item: &Value, track: Track) -> Option<Entry> {
+    match first(item, "musicVideoType").and_then(Value::as_str)? {
+        SONG => Some(Entry::Song(track)),
+        MUSIC_VIDEO => Some(Entry::MusicVideo(track)),
+        UPLOAD | OTHER_MUSIC => Some(Entry::Upload(track)),
+        _ => None,
+    }
+}
+
+/// What is in a playlist, and what to ask for to get more of it.
+pub fn playlist(answer: &Value) -> (Vec<Entry>, Option<&str>) {
+    // Below a short playlist there are suggestions, which are not part of it.
+    let list = first(answer, "musicPlaylistShelfRenderer")
+        .or_else(|| first(answer, "appendContinuationItemsAction"))
+        .unwrap_or(&Value::Null);
+    let entries = all(list, "musicResponsiveListItemRenderer")
+        .into_iter()
+        .filter_map(|item| entry(item, list_track(item)?))
+        .collect();
+    let more = first(list, "continuationCommand").and_then(|next| next["token"].as_str());
+    (entries, more)
+}
+
+pub fn playlist_title(answer: &Value) -> Option<String> {
+    first(answer, "musicResponsiveHeaderRenderer").and_then(|header| text(&header["title"]))
+}
+
+/// The videos that were asked for by their ids. Those that are gone are missing.
+pub fn videos(answer: &Value) -> Vec<Entry> {
+    all(answer, "playlistPanelVideoRenderer")
+        .into_iter()
+        .filter_map(|item| entry(item, queue_track(item)?))
+        .collect()
+}
+
 /// The songs that would play next.
 pub fn queue(answer: &Value) -> Vec<Track> {
     all(answer, "playlistPanelVideoRenderer")
         .into_iter()
         .filter(|item| is(SearchKind::Songs, item))
-        .filter_map(|item| {
-            let details = runs(&item["longBylineText"]);
-            let title = text(&item["title"])?;
-            let mut track = track(item["videoId"].as_str()?, title, details);
-            track.duration_ms = text(&item["lengthText"]).as_deref().and_then(length);
-            track.artwork = picture(&item["thumbnail"]);
-            Some(track)
-        })
+        .filter_map(queue_track)
         .collect()
+}
+
+fn queue_track(item: &Value) -> Option<Track> {
+    let details = runs(&item["longBylineText"]);
+    let title = text(&item["title"])?;
+    let mut track = track(item["videoId"].as_str()?, title, details);
+    track.duration_ms = text(&item["lengthText"]).as_deref().and_then(length);
+    track.artwork = picture(&item["thumbnail"]);
+    Some(track)
 }
 
 fn is(kind: SearchKind, item: &Value) -> bool {

@@ -5,6 +5,7 @@ use zofio_core::ipc::{OutsidePage, PlayerCommand};
 use zofio_core::settings::{MAX_FONT_SCALE, MIN_FONT_SCALE};
 use zofio_core::{folder, library};
 
+use crate::account::AccountPanel;
 use crate::app::{Page, use_app};
 use crate::color;
 use crate::icon::{Glyph, Icon, IconButton};
@@ -102,6 +103,11 @@ pub fn SettingsPage() -> impl IntoView {
                     is_on=Signal::derive(move || app.settings.with(|s| s.music_videos))
                     on_change=move |is_on| app.change_settings(|s| s.music_videos = is_on)
                 />
+            </div>
+
+            <h2>"Your YouTube account"</h2>
+            <div class="panel">
+                <AccountPanel />
             </div>
 
             <h2>"Music folders"</h2>

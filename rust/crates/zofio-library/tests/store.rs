@@ -1,4 +1,5 @@
 use rusqlite::Connection;
+use std::collections::HashMap;
 use zofio_core::{AppMode, Artwork, Favorites, Queue, Session, Settings, Source, Track};
 use zofio_library::{FileStamp, IndexedTrack, Store, StoreError};
 
@@ -142,14 +143,15 @@ fn played_songs_are_listed_once_and_newest_first() {
 #[test]
 fn playlists_can_be_made_changed_and_deleted() {
     let mut store = Store::open_in_memory().unwrap();
-    store.add_playlist("Rain", &[file("/a.mp3")]).unwrap();
-    store.add_playlist("Road", &[]).unwrap();
+    store.add_playlist("Rain", &[file("/a.mp3")], None).unwrap();
+    store.add_playlist("Road", &[], Some("PLroad")).unwrap();
     let mut rain = store.playlists().unwrap().remove(0);
     rain.name = "Storm".to_owned();
     rain.tracks.push(file("/b.mp3"));
     store.save_playlist(&rain).unwrap();
     let all = store.playlists().unwrap();
     assert_eq!((&all[0], all[1].name.as_str()), (&rain, "Road"));
+    assert_eq!(all[1].online_id.as_deref(), Some("PLroad"));
     store.delete_playlist(rain.id).unwrap();
     store.save_playlist(&rain).unwrap();
     assert_eq!(store.playlists().unwrap().len(), 1, "deleted for good");
@@ -174,7 +176,7 @@ fn a_database_from_a_newer_app_is_left_untouched() {
 }
 
 #[test]
-fn a_database_from_the_previous_version_keeps_its_data() {
+fn a_database_from_the_first_version_keeps_its_data() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("zofio.db");
     let mut favorites = Favorites::default();
@@ -187,11 +189,12 @@ fn a_database_from_the_previous_version_keeps_its_data() {
     store.save_settings(&settings).unwrap();
     store.save_favorites(&favorites).unwrap();
     drop(store);
-    // What version 2 of the database added.
+    // What later versions of the database added.
     Connection::open(&path)
         .unwrap()
         .execute_batch(
             "DROP TABLE session; DROP TABLE history; DROP TABLE playlists;
+             DROP TABLE song_versions;
              DELETE FROM settings WHERE name IN ('music_videos', 'cover_colors');
              PRAGMA user_version = 1;",
         )
@@ -203,4 +206,52 @@ fn a_database_from_the_previous_version_keeps_its_data() {
     assert_eq!(store.session().unwrap(), None);
     assert!(store.playlists().unwrap().is_empty());
     assert!(store.recent(5).unwrap().is_empty());
+}
+
+#[test]
+fn a_database_from_the_previous_version_keeps_its_playlists() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("zofio.db");
+    let mut store = Store::open(&path).unwrap();
+    store.add_playlist("Rain", &[file("/a.mp3")], None).unwrap();
+    let playlists = store.playlists().unwrap();
+    drop(store);
+    // What version 3 of the database added.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE playlists DROP COLUMN online_id;
+             DROP TABLE song_versions;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.playlists().unwrap(), playlists);
+}
+
+#[test]
+fn the_songs_played_most_come_first() {
+    let mut store = Store::open_in_memory().unwrap();
+    for path in ["/a.mp3", "/b.mp3", "/a.mp3", "/c.mp3"] {
+        store.add_to_history(&file(path)).unwrap();
+    }
+    let most = store.most_played(2).unwrap();
+    assert_eq!(most, [file("/a.mp3"), file("/c.mp3")]);
+}
+
+#[test]
+fn songs_of_videos_are_remembered() {
+    let mut store = Store::open_in_memory().unwrap();
+    let first = HashMap::from([
+        ("one".to_owned(), None),
+        ("two".to_owned(), Some(file("/b.mp3"))),
+    ]);
+    store.add_song_versions(&first).unwrap();
+    let second = HashMap::from([("one".to_owned(), Some(file("/a.mp3")))]);
+    store.add_song_versions(&second).unwrap();
+    let all = store.song_versions().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all["one"], Some(file("/a.mp3")));
+    assert_eq!(all["two"], Some(file("/b.mp3")));
 }

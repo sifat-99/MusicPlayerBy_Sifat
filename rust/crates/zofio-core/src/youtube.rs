@@ -49,6 +49,33 @@ pub struct OnlineHome {
     pub genres: Vec<Genre>,
 }
 
+/// A playlist that somebody has made on YouTube.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlinePlaylist {
+    pub id: String,
+    pub title: String,
+    /// With everything that is not music.
+    pub length: Option<usize>,
+    pub artwork: Option<Artwork>,
+}
+
+/// The id of the playlist that a link leads to. Many apps add more to a link when it is shared.
+pub fn playlist_id(link: &str) -> Option<String> {
+    let link = link.trim();
+    let id = match link.split_once("list=") {
+        Some((_, rest)) => rest.split(['&', '#']).next()?,
+        None => link,
+    };
+    let id = id.strip_prefix("VL").unwrap_or(id);
+    let is_id = |sign: char| sign.is_ascii_alphanumeric() || "-_".contains(sign);
+    // Albums, and playlists made by users and by YouTube Music. Likes and "Watch later" can be
+    // seen only by their owner, and mixes are different for everybody.
+    let is_known = ["PL", "OLAK5uy_", "RDCLAK5uy_"]
+        .iter()
+        .any(|start| id.starts_with(start));
+    (is_known && id.len() > 12 && id.chars().all(is_id)).then(|| id.to_owned())
+}
+
 /// What `player.js` can be asked to do.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
@@ -95,4 +122,34 @@ pub enum FrameEvent {
     Failed {
         code: u32,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_to_playlists_are_understood() {
+        let id = "PLabcdefghij-_123";
+        for link in [
+            format!("https://music.youtube.com/playlist?list={id}&si=shared"),
+            format!("  https://www.youtube.com/playlist?list={id}#top\n"),
+            format!("https://youtu.be/dQw4w9WgXcQ?list={id}"),
+            format!("https://music.youtube.com/browse/VL{id}")
+                .replace("https://music.youtube.com/browse/", ""),
+            id.to_owned(),
+        ] {
+            assert_eq!(playlist_id(&link).as_deref(), Some(id), "{link}");
+        }
+        for link in [
+            "",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/playlist?list=LL",
+            "https://www.youtube.com/watch?v=a&list=RDAMVMdQw4w9WgXcQ",
+            "https://www.youtube.com/playlist?list=PLabc/../../x12345",
+            "PLease add this playlist",
+        ] {
+            assert_eq!(playlist_id(link), None, "{link}");
+        }
+    }
 }

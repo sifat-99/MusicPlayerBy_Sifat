@@ -23,7 +23,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' artwork: http://artwork.localhost https://i.ytimg.com https://*.googleusercontent.com https://*.ggpht.com; frame-src http://localhost:* http://player.localhost; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' artwork: http://artwork.localhost https:; frame-src http://localhost:* http://player.localhost; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

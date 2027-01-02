@@ -8,6 +8,7 @@ use zofio_audio::Player;
 use zofio_core::ipc::{OutsidePage, PlayerCommand, QueueEntry, StartState};
 use zofio_core::{Playlist, Settings, Track, TrackKey};
 
+use crate::account::GoogleAccount;
 use crate::keeper::{self, Keeper};
 use crate::library::{self, Library};
 use crate::online::{self, Online};
@@ -21,6 +22,7 @@ pub fn start(
     player: State<Player>,
     online: State<Online>,
     keeper: State<Keeper>,
+    account: State<GoogleAccount>,
 ) -> StartState {
     let (home, is_home_fresh) = online::saved_home(&online);
     StartState {
@@ -29,6 +31,7 @@ pub fn start(
         online_session: keeper::online_session(&keeper, &library),
         home,
         is_home_fresh,
+        login: account.login(),
         ..library.start_state()
     }
 }
@@ -45,6 +48,16 @@ pub fn play(
         .select(&keys, start)
         .ok_or("This song is no longer in the library")?;
     player.play(tracks, start);
+    Ok(())
+}
+
+/// Plays a radio station. The others are for the buttons "Next" and "Previous".
+#[tauri::command]
+pub fn play_stations(player: State<Player>, stations: Vec<Track>, start: usize) -> Answer<()> {
+    if start >= stations.len() || !stations.iter().all(Track::is_station) {
+        return Err("This is not a radio station".to_owned());
+    }
+    player.play(stations, start);
     Ok(())
 }
 
@@ -91,7 +104,7 @@ pub fn add_playlist(
     tracks: Vec<Track>,
 ) -> Answer<Vec<Playlist>> {
     library
-        .change_playlists(|store| store.add_playlist(&name, &tracks))
+        .change_playlists(|store| store.add_playlist(&name, &tracks, None))
         .map_err(|e| e.to_string())
 }
 
@@ -173,6 +186,8 @@ pub async fn leave(app: AppHandle) -> Answer<()> {
 pub fn open_outside(app: AppHandle, page: OutsidePage) -> Answer<()> {
     let address = match page {
         OutsidePage::Project => "https://github.com/sifat-99/MusicPlayerBy_Sifat",
+        OutsidePage::GoogleProject => "https://console.cloud.google.com/auth/overview/personal",
+        OutsidePage::GooglePermissions => "https://myaccount.google.com/connections",
         OutsidePage::YoutubeTerms => "https://www.youtube.com/t/terms",
         OutsidePage::GooglePrivacy => "https://policies.google.com/privacy",
     };

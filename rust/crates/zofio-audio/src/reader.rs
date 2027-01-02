@@ -8,12 +8,12 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
 use thiserror::Error as ThisError;
 
-use crate::{CHANNELS, mp4, opus};
+use crate::{CHANNELS, LiveReader, live, mp4, opus};
 
 /// Decoders need a run-up after a seek before their output is exact.
 const PRE_ROLL_SECS: f64 = 0.3;
@@ -28,6 +28,8 @@ pub enum OpenError {
     File(#[from] io::Error),
     #[error("this file is damaged or its format is not supported: {0}")]
     Unsupported(String),
+    #[error("the station cannot be heard: {0}")]
+    Station(String),
 }
 
 impl From<Error> for OpenError {
@@ -37,6 +39,41 @@ impl From<Error> for OpenError {
                 Self::File(error)
             }
             error => Self::Unsupported(error.to_string()),
+        }
+    }
+}
+
+/// Something to listen to.
+pub enum Reader {
+    File(Box<TrackReader>),
+    Station(LiveReader),
+}
+
+impl From<TrackReader> for Reader {
+    fn from(reader: TrackReader) -> Self {
+        Self::File(Box::new(reader))
+    }
+}
+
+impl From<LiveReader> for Reader {
+    fn from(reader: LiveReader) -> Self {
+        Self::Station(reader)
+    }
+}
+
+impl Reader {
+    pub fn sample_rate(&self) -> u32 {
+        match self {
+            Self::File(reader) => reader.sample_rate(),
+            Self::Station(_) => live::RATE,
+        }
+    }
+
+    /// Appends the next piece of audio to `out`. Returns `false` at the end.
+    pub fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, OpenError> {
+        match self {
+            Self::File(reader) => reader.read(out),
+            Self::Station(reader) => reader.read(out),
         }
     }
 }
@@ -63,16 +100,22 @@ pub struct TrackReader {
 
 impl TrackReader {
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        let stream = MediaSourceStream::new(
-            Box::new(File::open(path)?),
-            MediaSourceStreamOptions::default(),
-        );
         let mut hint = Hint::new();
         if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(extension);
         }
+        Self::decode(Box::new(File::open(path)?), &hint, Some(path))
+    }
+
+    /// `file` is where the sound comes from, if it is a file.
+    pub(crate) fn decode(
+        source: Box<dyn MediaSource>,
+        hint: &Hint,
+        file: Option<&Path>,
+    ) -> Result<Self, OpenError> {
+        let stream = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
         let format = symphonia::default::get_probe().probe(
-            &hint,
+            hint,
             stream,
             FormatOptions::default(),
             MetadataOptions::default(),
@@ -97,7 +140,10 @@ impl TrackReader {
             .or_else(|| TimeBase::try_new(1, sample_rate))
             .ok_or_else(|| unsupported("unknown time base"))?;
 
-        let range = mp4::audible_range(&mut File::open(path)?, sample_rate).unwrap_or(None);
+        let range = match file {
+            Some(path) => mp4::audible_range(&mut File::open(path)?, sample_rate).unwrap_or(None),
+            None => None,
+        };
         // Ogg's time stamps count the start-up sound of Opus, but not that of Vorbis.
         let start_up = track
             .delay

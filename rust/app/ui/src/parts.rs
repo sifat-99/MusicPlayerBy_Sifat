@@ -30,6 +30,15 @@ pub fn artist_name(track: &Track) -> String {
     track.artist.clone().unwrap_or(UNKNOWN_ARTIST.to_owned())
 }
 
+/// What to show for a song or a station without a picture.
+pub fn icon_of(track: &Track) -> Icon {
+    if track.is_station() {
+        Icon::Radio
+    } else {
+        Icon::Note
+    }
+}
+
 /// `3:05`, or `1:02:03` from an hour on.
 pub fn clock(millis: u64) -> String {
     let seconds = millis / 1000;
@@ -516,7 +525,7 @@ pub fn SongRow(
     let key = song.key();
     let is_favorite = Memo::new(move |_| app.is_favorite(&key));
     let artist = artist_name(&song);
-    let on_this_device = !song.is_online();
+    let on_this_device = !song.is_online() && !song.is_station();
     let menu = {
         let song = song.clone();
         move || {
@@ -541,7 +550,7 @@ pub fn SongRow(
                 on:click=move |_| on_choose()
             >
                 <span class="song-cover">
-                    <Picture artwork=song.artwork />
+                    <Picture fallback=icon_of(&song) artwork=song.artwork />
                     <Show when=move || is_current.get()>
                         <Playing />
                     </Show>

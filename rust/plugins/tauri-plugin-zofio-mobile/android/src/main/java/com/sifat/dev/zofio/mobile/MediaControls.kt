@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -46,6 +47,12 @@ internal class MediaControls(
     private val audio = context.getSystemService(AudioManager::class.java)
     private val wakeLock = context.getSystemService(PowerManager::class.java)
         .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zofio:playback")
+
+    /** Without it, phones let the Wi-Fi sleep soon after the screen. */
+    @Suppress("DEPRECATION") // Its successor works only while the screen is on.
+    private val wifiLock = context.getSystemService(WifiManager::class.java)
+        .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "zofio:radio")
+        .apply { setReferenceCounted(false) }
 
     private var now = NowPlaying()
     private var isPlaying = false
@@ -90,6 +97,7 @@ internal class MediaControls(
         now = next
         if (next.status == NowPlaying.STOPPED) {
             setPlaying(false)
+            wifiLock.release()
             hide()
             return
         }
@@ -99,6 +107,7 @@ internal class MediaControls(
             send(PAUSE, null)
         }
         setPlaying(wantsToPlay)
+        if (isPlaying && next.live) wifiLock.acquire() else wifiLock.release()
         loadPicture(next.artwork)
         show()
     }
@@ -106,6 +115,7 @@ internal class MediaControls(
     /** Ends everything. This object cannot be used afterwards. */
     fun close() {
         setPlaying(false)
+        wifiLock.release()
         hide()
         session.release()
         pictureLoader.shutdown()
@@ -244,7 +254,7 @@ internal class MediaControls(
             PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
                 PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or
                 PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-                PlaybackState.ACTION_SEEK_TO,
+                if (now.live) 0 else PlaybackState.ACTION_SEEK_TO,
         )
         .setState(
             if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,

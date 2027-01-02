@@ -75,7 +75,7 @@ fn render(files: &[PathBuf], rate: u32, speed: f64, pitch: f64) -> (Vec<f32>, Ve
     let (mut samples, mut points) = (Vec::new(), Vec::new());
     loop {
         let start = samples.len() / 2;
-        let block = renderer.render(&mut samples, &mut |_| Some((1, open(rest.next()?))));
+        let block = renderer.render(&mut samples, &mut |_| Some((1, open(rest.next()?).into())));
         if samples.len() / 2 == start {
             return (samples, points);
         }

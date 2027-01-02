@@ -6,10 +6,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauri::{AppHandle, Manager};
 use zofio_core::ipc::{LibraryState, Notice, StartState, events};
+use zofio_core::taste;
 use zofio_core::{Favorites, Playlist, Session, Settings, Track, TrackKey};
 use zofio_library::{Problem, Scan, Store, StoreError};
 
 use crate::{keeper, playback};
+
+/// How many of the songs played most count as known.
+const KNOWN: usize = 500;
 
 pub struct Library {
     artwork_folder: PathBuf,
@@ -78,6 +82,7 @@ impl Library {
             online_session: None,
             home: None,
             is_home_fresh: false,
+            login: Default::default(),
         }
     }
 
@@ -112,6 +117,54 @@ impl Library {
         let mut inner = self.lock();
         inner.store.add_to_history(track)?;
         inner.store.recent(keeper::RECENT)
+    }
+
+    /// Online songs to find similar ones of, and all songs that the user knows already.
+    pub fn taste(&self, count: usize, seed: u64) -> (Vec<Track>, Vec<Track>) {
+        let inner = self.lock();
+        // Without them there is only less to go by.
+        let most_played = inner.store.most_played(KNOWN).unwrap_or_default();
+        let recent = inner.store.recent(keeper::RECENT).unwrap_or_default();
+        let mut favorites = inner.favorites.tracks().to_vec();
+        favorites.reverse();
+        let starts = taste::starting_points(&[&most_played, &favorites, &recent], count, seed);
+        (starts, [most_played, recent, favorites].concat())
+    }
+
+    /// The songs of videos that were looked for before.
+    pub fn song_versions(&self) -> HashMap<String, Option<Track>> {
+        self.lock().store.song_versions().unwrap_or_default()
+    }
+
+    /// Saves the songs of a playlist on YouTube, as a new playlist or in the one that follows it.
+    /// An existing one keeps its name, which the user may have changed.
+    pub fn save_online_playlist(
+        &self,
+        online_id: &str,
+        title: &str,
+        songs: Vec<Track>,
+        versions: &HashMap<String, Option<Track>>,
+    ) -> Result<Vec<Playlist>, StoreError> {
+        let known = self
+            .lock()
+            .playlists
+            .iter()
+            .find(|list| list.online_id.as_deref() == Some(online_id))
+            .cloned();
+        self.change_playlists(|store| {
+            store.add_song_versions(versions)?;
+            match known {
+                Some(mut playlist) => {
+                    playlist.tracks = songs;
+                    store.save_playlist(&playlist)
+                }
+                None => store.add_playlist(title, &songs, Some(online_id)),
+            }
+        })
+    }
+
+    pub fn wants_videos(&self) -> bool {
+        self.lock().settings.music_videos
     }
 
     /// Makes a change to the playlists and returns all of them afterwards.
@@ -369,6 +422,46 @@ mod tests {
         assert_eq!(state.settings, settings);
         assert_eq!(state.favorites, [song, online]);
         assert_eq!(state.library.tracks.len(), 2);
+    }
+
+    #[test]
+    fn a_followed_playlist_is_saved_once_and_keeps_its_name() {
+        let Rig { library, .. } = rig(&[]);
+        let song = |id: &str| {
+            let video_id = id.to_owned();
+            Track::new(Source::Online { video_id }, id)
+        };
+        let versions = HashMap::from([("video".to_owned(), Some(song("a")))]);
+        let save = |songs| library.save_online_playlist("PLrain", "Rain", songs, &versions);
+        let mut list = save(vec![song("a")]).expect("saved").remove(0);
+        assert_eq!((list.name.as_str(), list.tracks.len()), ("Rain", 1));
+        list.name = "My rain".to_owned();
+        library
+            .change_playlists(|store| store.save_playlist(&list))
+            .expect("renamed");
+        let lists = save(vec![song("a"), song("b")]).expect("saved");
+        assert_eq!(lists.len(), 1);
+        assert_eq!(
+            (lists[0].name.as_str(), lists[0].tracks.len()),
+            ("My rain", 2)
+        );
+        assert_eq!(library.song_versions(), versions);
+    }
+
+    #[test]
+    fn what_was_played_and_liked_shows_the_taste() {
+        let Rig { library, .. } = rig(&[]);
+        let song = |id: &str| {
+            let video_id = id.to_owned();
+            Track::new(Source::Online { video_id }, id)
+        };
+        assert_eq!(library.taste(5, 1), (Vec::new(), Vec::new()));
+        library.add_to_history(&song("played")).expect("saved");
+        library.toggle_favorite(&song("liked")).expect("saved");
+        let (mut starts, known) = library.taste(5, 1);
+        starts.sort_by_key(Track::key);
+        assert_eq!(starts, [song("liked"), song("played")]);
+        assert!(known.contains(&song("liked")) && known.contains(&song("played")));
     }
 
     #[test]

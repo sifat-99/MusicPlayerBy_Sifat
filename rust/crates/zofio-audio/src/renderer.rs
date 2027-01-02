@@ -2,13 +2,13 @@ use std::collections::VecDeque;
 
 use crate::resampler::Resampler;
 use crate::stretcher::Stretcher;
-use crate::{CHANNELS, OpenError, TrackReader};
+use crate::{CHANNELS, OpenError, Reader};
 
 const BLOCK_FRAMES: usize = 1024;
 
 /// Called when a track ends, with the reason if it broke off early. Returns the following
 /// track and how many places further in the queue it is.
-pub type NextTrack<'a> = &'a mut dyn FnMut(Option<OpenError>) -> Option<(usize, TrackReader)>;
+pub type NextTrack<'a> = &'a mut dyn FnMut(Option<OpenError>) -> Option<(usize, Reader)>;
 
 /// Says what is heard from a given output frame onwards.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,7 +29,7 @@ pub struct TimePoint {
 /// where one ends and the next begins.
 pub struct Renderer {
     rate: u32,
-    reader: TrackReader,
+    reader: Reader,
     resampler: Option<Resampler>,
     stretcher: Option<Stretcher>,
     speed: f64,
@@ -57,7 +57,7 @@ impl Renderer {
     /// Starts with `reader`, which has already been moved to `secs`.
     pub fn new(
         rate: u32,
-        reader: TrackReader,
+        reader: impl Into<Reader>,
         secs: f64,
         speed: f64,
         pitch: f64,
@@ -79,7 +79,7 @@ impl Renderer {
             }]),
             decoded: Vec::new(),
             finished: false,
-            reader,
+            reader: reader.into(),
         };
         renderer.start_resampler()?;
         Ok(renderer)

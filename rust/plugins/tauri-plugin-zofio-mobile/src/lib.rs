@@ -49,6 +49,8 @@ pub struct NowPlaying {
     pub position_ms: u64,
     pub duration_ms: Option<u64>,
     pub speed: f64,
+    /// It arrives over the internet, and cannot be rewound.
+    pub live: bool,
 }
 
 pub struct Mobile(PluginHandle<Wry>);
@@ -101,6 +103,41 @@ impl Mobile {
     /// Asks the user for permission to see the phone's songs, and waits for the answer.
     pub async fn ask_for_songs(&self) -> Result<(), PluginInvokeError> {
         self.0.run_mobile_plugin_async("askForSongs", ()).await
+    }
+
+    /// Access to the user's Google account for an hour, as far as `permission` goes. If they
+    /// have not allowed it yet, Google asks them, or there is none if it must not ask.
+    pub async fn google_access(
+        &self,
+        permission: &'static str,
+        asks: bool,
+    ) -> Result<Option<String>, PluginInvokeError> {
+        #[derive(Serialize)]
+        struct Question {
+            permission: &'static str,
+            asks: bool,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            access: Option<String>,
+        }
+        let question = Question { permission, asks };
+        let answer: Answer = self
+            .0
+            .run_mobile_plugin_async("googleAccess", question)
+            .await?;
+        Ok(answer.access)
+    }
+
+    /// The phone keeps the access for later, until it is told not to.
+    pub async fn forget_google_access(&self, access: String) -> Result<(), PluginInvokeError> {
+        #[derive(Serialize)]
+        struct Forget {
+            access: String,
+        }
+        self.0
+            .run_mobile_plugin_async("forgetGoogleAccess", Forget { access })
+            .await
     }
 
     /// Goes to the home screen while the app keeps running.

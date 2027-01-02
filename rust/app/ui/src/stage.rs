@@ -9,7 +9,7 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlElement;
 
 use crate::app::{App, use_app};
-use crate::parts::Picture;
+use crate::parts::{Picture, icon_of};
 
 /// Covers are loaded about this large.
 const COVER: u32 = 544;
@@ -195,14 +195,14 @@ fn Covers() -> impl IntoView {
     let cover = Memo::new(move |_| {
         app.track.with(|track| {
             let track = track.as_ref()?;
-            Some((track.key(), track.artwork.clone()))
+            Some((track.key(), (track.artwork.clone(), icon_of(track))))
         })
     });
-    let layers = last_two(move || cover.get().map(|(_, artwork)| artwork));
+    let layers = last_two(move || cover.get().map(|(_, look)| look));
     view! {
-        <For each=move || layers.get() key=|(id, _)| *id let((_, artwork))>
+        <For each=move || layers.get() key=|(id, _)| *id let((_, (artwork, fallback)))>
             <div class="cover-layer">
-                <Picture artwork size=COVER />
+                <Picture artwork fallback size=COVER />
             </div>
         </For>
     }

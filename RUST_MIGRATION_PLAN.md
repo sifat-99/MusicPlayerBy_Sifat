@@ -306,7 +306,7 @@ The main feature since 2026-12-30: Home and Search show YouTube Music; songs on 
 
 **Not checked yet:** Windows, Linux, older Android versions, turning the phone's screen off during an online song, and sound (all tests were muted).
 
-**Left out:** signing in, the user's own YouTube playlists, lyrics, and the notification for online songs.
+**Left out:** lyrics, and the notification for online songs.
 
 **Before a release:** YouTube asks apps to [identify themselves](https://developers.google.com/youtube/terms/required-minimum-functionality) with an address made from the app's ID. The page passes that ID along, but its own address is `localhost`.
 
@@ -339,6 +339,31 @@ The main feature since 2026-12-30: Home and Search show YouTube Music; songs on 
 **Not checked yet:** Windows, Linux, older Android versions, and sound (all tests were muted).
 
 **Ads:** YouTube decides whether its player shows one. YouTube's terms do not allow apps to remove them, so this app does not. Songs on the device never have any.
+
+### Phase 7c: For you, playlists, Google login and radio - built 2027-01-02
+
+- **"For you"** on Home (`taste.rs`): songs similar to what is played and liked in ZOFIO. No login. Kept for a day; a button asks for others.
+- **Playlists by link:** a public or unlisted YouTube playlist is saved with its link and can be refreshed. Most of them hold videos, so each one is looked up on YouTube Music (`matching.rs`) and its song is used. What has no song there is left out, and the page says how many. YouTube refuses more searches after a few hundred in a short time, also those that the user types. So at most 150 new videos are looked up in one go, two at a time, and the app stops at the first refusal. Updating the playlist later goes on from there.
+- **Google login (optional):** the user's own playlists, private ones too, and liked music. Read-only. Computers log in through the browser, Android through Google Play services. Each user registers the app once: [rust/GOOGLE_LOGIN.md](rust/GOOGLE_LOGIN.md). What Google sends is deleted on logging out, and after 30 days at the latest.
+- **Radio** (`live.rs`, `zofio-online/radio.rs`): free internet stations from the [Radio Browser](https://www.radio-browser.info) directory. The app's own engine plays them, so they go on in the background and have buttons on the lock screen.
+
+Google does not tell apps which playlists the user saved from others, or what YouTube recommends. The link and "For you" stand in for these.
+
+| Check (2027-01-02) | Result |
+|---|---|
+| Playlist with 71 entries, by link | 35 songs, 14 left out, in 12 seconds |
+| Playlist with 40 entries, by link | 23 songs, 17 left out, in 5 seconds |
+| 8 Bangla and Hindi stations with the real sound engine, muted | All play, after 0.5 to 2.5 seconds; pausing and going on works |
+| Every new screen in a browser, at phone and desktop size | Works |
+| Mac app: "For you", 4 stations, next and pause, a playlist by link, data from the previous version | Works |
+| Android 17 phone: updated over the previous version | The paused song was kept; "For you" and the stations appear |
+| Phone: radio with the app minimized; next, pause and play from outside the app | Works |
+| Phone: radio with the screen off and locked | 45 seconds of sound in 46 seconds, no gaps |
+| Phone: a YouTube song from "For you" | Plays; pauses when the app is minimized |
+| Phone: a playlist by link | Not finished: YouTube refused the searches, after hundreds of them in the tests of that day |
+| Google login | Only against a stand-in for Google's servers |
+
+**Not checked yet:** the login with a real Google account, a playlist by link on a phone, and the gentler lookups with a real playlist.
 
 ### Phase 8: Release and cutover (M)
 
@@ -387,7 +412,7 @@ Checked on this Mac: Rust 1.101.0 is installed. Flutter and full Xcode are not, 
 1. **UI stack:** decided on 2026-12-29: Tauri 2 + Leptos.
 2. **Online music:** decided on 2026-12-29: offline first, then YouTube through its embedded player. This gives up background play and downloads for online songs. Since 2026-12-30, YouTube Music is the main feature, and the iPhone version comes later.
 
-   On 2027-01-02: songs only, with music videos as a setting that is off at first. No accounts and no paid services.
+   On 2027-01-02: songs only, with music videos as a setting that is off at first. No paid services. Later the same day: a Google login that stays optional, and free radio for listening in the background. YouTube songs still pause when the app leaves the phone's screen, and the app does not touch YouTube's ads.
 
    Without `rustypipe`, the app no longer has to be GPL-3.0, so the licence is a free choice.
 3. **Platforms:** decided on 2026-12-30: Android (APK), macOS (DMG), iPhone (IPA), Windows (EXE) and Linux. Screens are designed for phones first and adapt to desktop windows. macOS comes first because it can be tested on this machine.

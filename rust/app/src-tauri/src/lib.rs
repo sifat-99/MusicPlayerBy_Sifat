@@ -1,5 +1,6 @@
 //! ZOFIO's app. The window ([`zofio-ui`]) draws; everything else happens here.
 
+mod account;
 #[cfg(target_os = "android")]
 mod android;
 mod artwork;
@@ -13,10 +14,12 @@ mod playback;
 mod player_page;
 
 use std::error::Error;
+use std::sync::Arc;
 
 use tauri::{App, Manager, RunEvent};
-use zofio_audio::Player;
+use zofio_audio::{Broadcast, Player};
 
+use crate::account::GoogleAccount;
 use crate::keeper::{Keeper, SleepTimer};
 use crate::library::Library;
 use crate::online::Online;
@@ -46,6 +49,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::start,
             commands::play,
+            commands::play_stations,
             commands::enqueue,
             commands::queue,
             commands::control,
@@ -64,6 +68,14 @@ pub fn run() {
             online::online_mix,
             online::online_genre,
             online::online_similar,
+            online::for_you,
+            online::save_online_playlist,
+            online::radio_stations,
+            account::log_in,
+            account::stop_login,
+            account::log_out,
+            account::refresh_account,
+            account::account_playlist,
             keeper::save_online_session,
             keeper::save_online_progress,
             keeper::played_online,
@@ -90,13 +102,23 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let main_folder = paths.audio_dir().ok().filter(|_| cfg!(desktop));
     let data_folder = paths.app_data_dir()?;
     let library = Library::open(&data_folder, main_folder)?;
-    let (player, events) = Player::new();
+    let online = Online::start(&data_folder);
+    let radio = online.radio();
+    let (player, events) = Player::with_stations(Arc::new(move |url| {
+        let station = radio.connect(url)?;
+        Ok(Broadcast {
+            sound: station.sound,
+            mime: station.mime,
+            title: station.title,
+        })
+    }));
     app.manage(library);
     app.manage(player);
     app.manage(Keeper::default());
     app.manage(SleepTimer::default());
     keeper::restore(app.handle());
-    app.manage(Online::start(data_folder.join("home.json")));
+    app.manage(online);
+    app.manage(GoogleAccount::open(&data_folder));
     #[cfg(desktop)]
     media_keys::connect(app.handle());
     #[cfg(target_os = "android")]

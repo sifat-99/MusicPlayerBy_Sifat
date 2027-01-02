@@ -6700,7 +6700,11 @@ dependencies = [
 name = "zofio-online"
 version = "3.0.0-dev"
 dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.4.4",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.27",
  "ureq",
  "zofio-core",

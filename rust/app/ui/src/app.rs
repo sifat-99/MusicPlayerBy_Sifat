@@ -9,10 +9,13 @@ use leptos::task::spawn_local;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zofio_core::ipc::{
-    LibraryState, Notice, OutsidePage, PlayerCommand, PlayerState, PlayerStatus, QueueEntry,
-    StartState, events,
+    GoogleClient, LibraryState, Login, Notice, OnlineSongs, OutsidePage, PlayerCommand,
+    PlayerState, PlayerStatus, Progress, QueueEntry, StartState, events,
 };
-use zofio_core::youtube::{FrameEvent, Genre, Mix, OnlineHome, SearchKind, Shelf};
+use zofio_core::radio::StationChoice;
+use zofio_core::youtube::{
+    FrameEvent, Genre, Mix, OnlineHome, OnlinePlaylist, SearchKind, Shelf, playlist_id,
+};
 use zofio_core::{Listening, Playlist, Session, Settings, Track, TrackKey, library};
 
 use crate::bridge;
@@ -25,7 +28,7 @@ pub type Songs = Arc<Vec<Track>>;
 
 const NOTICE_TIME: Duration = Duration::from_secs(4);
 /// How long to wait for the next letter before searching online.
-const TYPING_TIME: Duration = Duration::from_millis(350);
+pub const TYPING_TIME: Duration = Duration::from_millis(350);
 /// How long pages take to leave. Also in `style.css`.
 const LEAVE_TIME: Duration = Duration::from_millis(280);
 /// How often the position in an online song is saved.
@@ -46,6 +49,10 @@ pub enum Page {
     // On YouTube Music.
     Genre(Genre),
     Mix(Mix),
+    /// One of the user's playlists there, after they have logged in.
+    AccountPlaylist(OnlinePlaylist),
+    /// The number of one of the choices in `radio.rs`.
+    Radio(usize),
     // The user's own.
     Favorites,
     Recent,
@@ -103,6 +110,8 @@ pub struct App {
     pub online: Online,
     pub track: Memo<Option<Track>>,
     pub current: Memo<Option<TrackKey>>,
+    /// Whether a radio station is chosen.
+    pub is_radio: Memo<bool>,
     pub playing: Memo<bool>,
     /// In the order it plays.
     pub queue: RwSignal<Arc<Vec<QueueEntry>>>,
@@ -124,6 +133,8 @@ pub struct App {
     pub mood: RwSignal<Mood>,
 
     pub home: RwSignal<Loading<OnlineHome>>,
+    /// Songs that the user may like, by everything that they play.
+    pub for_you: RwSignal<Songs>,
     /// Online songs like one that the user knows.
     pub picks: RwSignal<Songs>,
     pub search: RwSignal<String>,
@@ -133,6 +144,16 @@ pub struct App {
     pub past_searches: RwSignal<Vec<String>>,
     /// Counts the searches, because an older one may be answered later.
     searches: StoredValue<u32>,
+
+    pub login: RwSignal<Login>,
+    /// Whether a login waits for the user.
+    pub is_logging_in: RwSignal<bool>,
+    /// What was typed for a login that has not worked yet: the client ID and the secret.
+    pub typed_client: (RwSignal<String>, RwSignal<String>),
+    /// Whether a playlist is being saved from YouTube.
+    pub is_saving: RwSignal<bool>,
+    /// How far the search for the songs of a playlist is.
+    pub progress: RwSignal<Option<Progress>>,
 }
 
 pub fn random_seed() -> u64 {
@@ -183,6 +204,7 @@ impl App {
             online,
             track,
             current: Memo::new(move |_| track.with(|track| track.as_ref().map(Track::key))),
+            is_radio: Memo::new(move |_| player.with(|now| now.on_air.is_some())),
             playing: Memo::new(move |_| player.with(|now| now.status == PlayerStatus::Playing)),
             queue: RwSignal::new(Arc::default()),
             sleep_at: RwSignal::new(None),
@@ -198,12 +220,18 @@ impl App {
             stage: Stage::new(),
             mood: RwSignal::new(Mood::of_color(Settings::default().accent_color)),
             home: RwSignal::new(Loading::Waiting),
+            for_you: RwSignal::new(Songs::default()),
             picks: RwSignal::new(Songs::default()),
             search: RwSignal::new(String::new()),
             wants_videos: RwSignal::new(false),
             results: RwSignal::new(Loading::Waiting),
             past_searches: RwSignal::new(bridge::remembered("searches").unwrap_or_default()),
             searches: StoredValue::new(0),
+            login: RwSignal::new(Login::default()),
+            is_logging_in: RwSignal::new(false),
+            typed_client: (RwSignal::default(), RwSignal::default()),
+            is_saving: RwSignal::new(false),
+            progress: RwSignal::new(None),
         };
         bridge::listen(events::PLAYER, move |now: PlayerState| {
             if online.is_active.get_untracked() {
@@ -223,6 +251,7 @@ impl App {
         });
         bridge::listen(events::NOTICE, move |notice| app.show(notice));
         bridge::listen(events::RECENT, move |recent| app.recent.set(recent));
+        bridge::listen(events::PROGRESS, move |now| app.progress.set(Some(now)));
         let _ = window_event_listener(leptos::ev::resize, move |_| {
             if app.is_wide.get_untracked() != is_wide() {
                 app.is_wide.set(is_wide());
@@ -268,6 +297,7 @@ impl App {
             if state.is_phone {
                 bridge::on_back_button(move || app.go_back_or_leave());
             }
+            app.login.set(state.login);
             app.started.set(true);
             let has_home = state.home.is_some();
             if let Some(home) = state.home {
@@ -277,6 +307,8 @@ impl App {
             if !(has_home && state.is_home_fresh) {
                 app.load_home();
             }
+            app.choose_for_you(false);
+            app.refresh_login();
         });
         app
     }
@@ -345,15 +377,16 @@ impl App {
         });
     }
 
-    /// Plays `songs`, beginning with the one at `start`. Songs on the device and online songs
-    /// play in different ways, so only those of the same kind follow.
+    /// Plays `songs`, beginning with the one at `start`. Songs on the device, online songs and
+    /// radio stations play in different ways, so only those of the same kind follow.
     pub fn play(self, songs: &[Track], start: usize) {
         let Some(first) = songs.get(start) else {
             return;
         };
         let is_online = first.is_online();
+        let is_station = first.is_station();
         let of_kind = |songs: &[Track]| -> Vec<Track> {
-            let songs = songs.iter().filter(|song| song.is_online() == is_online);
+            let songs = songs.iter().filter(|song| song.goes_with(first));
             songs.cloned().collect()
         };
         let start = of_kind(&songs[..start]).len();
@@ -362,8 +395,21 @@ impl App {
             self.play_online(songs, start);
         } else {
             self.stop_online();
-            self.play_from_device(&songs, start);
+            if is_station {
+                self.play_stations(songs, start);
+            } else {
+                self.play_from_device(&songs, start);
+            }
         }
+    }
+
+    fn play_stations(self, stations: Vec<Track>, start: usize) {
+        #[derive(Serialize)]
+        struct Play {
+            stations: Vec<Track>,
+            start: usize,
+        }
+        self.request("play_stations", Play { stations, start }, |()| {});
     }
 
     fn play_from_device(self, songs: &[Track], start: usize) {
@@ -416,26 +462,27 @@ impl App {
             is_next: bool,
         }
         let Some(first) = songs.first() else { return };
-        let is_online = first.is_online();
-        let now = self.track.with_untracked(|track| {
-            let track = track.as_ref();
-            track.map(Track::is_online)
-        });
-        match now {
+        match self.track.get_untracked() {
             None => return self.play(&songs, 0),
-            Some(now) if now != is_online => {
+            Some(now) if now.is_station() => {
+                return self.tell(
+                    "Nothing can follow a radio station. Play a song first.",
+                    true,
+                );
+            }
+            Some(now) if !now.goes_with(first) => {
                 return self.tell(
                     "Online songs and songs on this device cannot be in one queue.",
                     true,
                 );
             }
-            Some(true) => {
+            Some(now) if now.is_online() => {
                 self.online
                     .player
                     .update_value(|player| player.enqueue(songs, is_next, random_seed()));
                 self.show_online();
             }
-            Some(false) => {
+            Some(_) => {
                 let keys = songs.iter().map(Track::key).collect();
                 self.request("enqueue", Enqueue { keys, is_next }, |()| {});
             }
@@ -799,7 +846,11 @@ impl App {
                 .player
                 .with(|now| listening.try_update_value(|listening| listening.hear(now)));
             if let Some(track) = song.flatten() {
-                self.request("played_online", Played { track }, |()| {});
+                self.request("played_online", Played { track }, move |()| {
+                    if self.for_you.with_untracked(|songs| songs.is_empty()) {
+                        self.choose_for_you(false);
+                    }
+                });
             }
         });
     }
@@ -860,6 +911,22 @@ impl App {
         spawn_local(async move {
             if let Ok(songs) = bridge::call("online_similar", &Similar { track }).await {
                 self.picks.set(songs);
+            }
+        });
+    }
+
+    /// Fills "For you". It stays the same for a day, unless the user wants `other` songs.
+    pub fn choose_for_you(self, other: bool) {
+        #[derive(Serialize)]
+        struct Choose {
+            other: bool,
+        }
+        spawn_local(async move {
+            match bridge::call("for_you", &Choose { other }).await {
+                Ok(songs) => self.for_you.set(songs),
+                Err(text) if other => self.tell(&text, true),
+                // Home says it already when nothing can be reached.
+                Err(_) => {}
             }
         });
     }
@@ -927,6 +994,124 @@ impl App {
             id: String,
         }
         Self::fetch("online_mix", Open { id: id.to_owned() }, into);
+    }
+
+    pub fn load_stations(self, choice: StationChoice, into: RwSignal<Loading<Songs>>) {
+        #[derive(Serialize)]
+        struct Find {
+            choice: StationChoice,
+        }
+        Self::fetch("radio_stations", Find { choice }, into);
+    }
+
+    /// Saves the playlist that a link leads to, or brings it up to date. Then shows it.
+    pub fn save_online_playlist(self, link: String) {
+        #[derive(Serialize)]
+        struct Save {
+            link: String,
+        }
+        let id = playlist_id(&link);
+        self.is_saving.set(true);
+        spawn_local(async move {
+            let lists = bridge::call("save_online_playlist", &Save { link }).await;
+            self.is_saving.set(false);
+            self.progress.set(None);
+            let lists: Vec<Playlist> = match lists {
+                Ok(lists) => lists,
+                Err(text) => return self.tell(&text, true),
+            };
+            let saved = lists
+                .iter()
+                .find(|list| id.is_some() && list.online_id == id);
+            let page = saved.map(|list| Page::Playlist(list.id));
+            self.playlists.set(lists);
+            let is_asking = self
+                .sheet
+                .with_untracked(|sheet| *sheet == Some(Sheet::FromYoutube));
+            match page {
+                // Only if the user still waits for it.
+                Some(page) if is_asking => self.open(page),
+                _ => self.tell("The playlist is up to date", false),
+            }
+        });
+    }
+
+    // --- The user's account ---
+
+    /// Lets the user log in with Google. `client` is needed the first time on a computer.
+    pub fn log_in(self, client: Option<GoogleClient>) {
+        #[derive(Serialize)]
+        struct LogIn {
+            client: Option<GoogleClient>,
+        }
+        self.is_logging_in.set(true);
+        spawn_local(async move {
+            let login = bridge::call::<Login>("log_in", &LogIn { client }).await;
+            self.is_logging_in.set(false);
+            match login {
+                Ok(login) => {
+                    self.login.set(login);
+                    self.typed_client.0.update(String::clear);
+                    self.typed_client.1.update(String::clear);
+                    self.tell("You are logged in", false);
+                }
+                Err(text) => {
+                    self.tell(&text, true);
+                    self.refresh_login();
+                }
+            }
+        });
+    }
+
+    pub fn stop_login(self) {
+        self.request("stop_login", NoArguments {}, |()| {});
+    }
+
+    pub fn log_out(self) {
+        spawn_local(async move {
+            let login = bridge::call::<Login>("log_out", &NoArguments {}).await;
+            let is_account = |page: &OpenPage| matches!(page.page, Page::AccountPlaylist(_));
+            self.leave(is_account);
+            match login {
+                Ok(login) => self.login.set(login),
+                Err(text) => {
+                    self.tell(&text, true);
+                    self.refresh_login();
+                }
+            }
+        });
+    }
+
+    fn refresh_login(self) {
+        self.request("refresh_account", NoArguments {}, move |login| {
+            self.login.set(login);
+        });
+    }
+
+    /// The songs in one of the user's playlists on YouTube. `again` asks for them even if they
+    /// are known.
+    pub fn load_account_playlist(
+        self,
+        id: &str,
+        again: bool,
+        into: RwSignal<Loading<OnlineSongs>>,
+    ) {
+        #[derive(Serialize)]
+        struct Open {
+            id: String,
+            again: bool,
+        }
+        let id = id.to_owned();
+        into.set(Loading::Waiting);
+        spawn_local(async move {
+            let songs = bridge::call("account_playlist", &Open { id, again }).await;
+            self.progress.set(None);
+            if songs.is_err() {
+                // The login may be over.
+                self.refresh_login();
+            }
+            let _ = into.try_set(songs.map_or_else(Loading::Failed, Loading::Done));
+        });
     }
 
     pub fn load_genre(self, genre: Genre, into: RwSignal<Loading<Vec<Shelf>>>) {

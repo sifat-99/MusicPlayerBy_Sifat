@@ -3,13 +3,15 @@
 use std::sync::Arc;
 
 use leptos::prelude::*;
-use zofio_core::youtube::{Genre, Shelf};
+use zofio_core::youtube::{Genre, OnlinePlaylist, Shelf};
 use zofio_core::{Track, library};
 
+use crate::account::{icon_of, length_of};
 use crate::app::{Loading, Page, Songs, random_seed, use_app};
 use crate::icon::{Glyph, Icon, IconButton};
 use crate::pages::{Card, copy, select};
-use crate::parts::{Missing, Picture, SongRow, artist_name};
+use crate::parts::{self, Missing, Picture, SongRow, artist_name};
+use crate::radio::RadioShelf;
 use crate::sheet::Spot;
 
 /// How many of the popular songs are in the row.
@@ -89,11 +91,18 @@ pub fn HomePage() -> impl IntoView {
                 None => ().into_any(),
             }}
             {move || {
+                let songs = app.for_you.get();
+                let on_other = Callback::new(move |()| app.choose_for_you(true));
+                (!songs.is_empty()).then(|| view! { <Crate title="For you" songs on_other /> })
+            }}
+            {move || {
                 let songs = popular.get();
                 (!songs.is_empty()).then(|| view! { <Crate title="Popular now" songs /> })
             }}
+            <AccountPlaylists />
             <QuickPicks />
             <Played />
+            <RadioShelf />
             <For each=move || shelves.get() key=|shelf| shelf.title.clone() let(shelf)>
                 <Mixes shelf />
             </For>
@@ -123,7 +132,13 @@ fn Ghosts() -> impl IntoView {
 
 /// Large covers that turn like records in a crate.
 #[component]
-fn Crate(title: &'static str, songs: Songs) -> impl IntoView {
+fn Crate(
+    title: &'static str,
+    songs: Songs,
+    /// Puts other songs in their place.
+    #[prop(optional, into)]
+    on_other: Option<Callback<()>>,
+) -> impl IntoView {
     let app = use_app();
     let all = Arc::clone(&songs);
     let sleeves = songs
@@ -144,10 +159,22 @@ fn Crate(title: &'static str, songs: Songs) -> impl IntoView {
     view! {
         <div class="section">
             <h2>{title}</h2>
-            <button class="chip" on:click=move |_| app.play_all(&all, false)>
-                <Glyph icon=Icon::Play />
-                "Play all"
-            </button>
+            <span class="section-buttons">
+                <button class="chip" on:click=move |_| app.play_all(&all, false)>
+                    <Glyph icon=Icon::Play />
+                    "Play all"
+                </button>
+                {on_other
+                    .map(|on_other| {
+                        view! {
+                            <IconButton
+                                icon=Icon::Refresh
+                                label="Other songs"
+                                on_press=move || on_other.run(())
+                            />
+                        }
+                    })}
+            </span>
         </div>
         <div class="crate">{sleeves}</div>
     }
@@ -196,7 +223,7 @@ fn Played() -> impl IntoView {
                     title=song.title.clone()
                     detail=artist_name(song)
                     artwork=song.artwork.clone()
-                    icon=Icon::Note
+                    icon=parts::icon_of(song)
                     on_press=move || app.choose(&songs, index)
                 />
             }
@@ -219,6 +246,41 @@ fn Played() -> impl IntoView {
                 />
             </div>
             <div class="shelf small">{cards}</div>
+        </Show>
+    }
+}
+
+/// The user's playlists on YouTube, after they have logged in.
+#[component]
+fn AccountPlaylists() -> impl IntoView {
+    let app = use_app();
+    let playlists = Memo::new(move |_| {
+        app.login.with(|login| {
+            let account = login.account.as_ref();
+            account.map_or(Vec::new(), |account| account.playlists.clone())
+        })
+    });
+    let cards = move || {
+        let card = |list: OnlinePlaylist| {
+            view! {
+                <Card
+                    class="stack"
+                    title=list.title.clone()
+                    detail=length_of(&list)
+                    artwork=list.artwork.clone()
+                    icon=icon_of(&list)
+                    on_press=move || app.open(Page::AccountPlaylist(list.clone()))
+                />
+            }
+        };
+        playlists.get().into_iter().map(card).collect_view()
+    };
+    view! {
+        <Show when=move || playlists.with(|playlists| !playlists.is_empty())>
+            <div class="section">
+                <h2>"Your playlists on YouTube"</h2>
+            </div>
+            <div class="shelf">{cards}</div>
         </Show>
     }
 }
