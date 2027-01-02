@@ -5,16 +5,22 @@
 //! more often.
 
 use serde_json::Value;
-use zofio_core::youtube::{Playlist, Shelf};
+use zofio_core::youtube::{Genre, Mix, SearchKind, Shelf};
 use zofio_core::{Artwork, Source, Track};
 
 /// Pictures are shown up to about this wide.
 const PICTURE_WIDTH: u64 = 226;
+/// What YouTube Music calls a song that the label has delivered as sound.
+const SONG: &str = "MUSIC_VIDEO_TYPE_ATV";
+/// What it calls an official music video. Everything else is a podcast, a film, or something
+/// that a user has uploaded.
+const MUSIC_VIDEO: &str = "MUSIC_VIDEO_TYPE_OMV";
 
-/// The songs of a list or a playlist.
-pub fn tracks(answer: &Value) -> Vec<Track> {
+/// The songs or the music videos in a list.
+pub fn tracks(answer: &Value, kind: SearchKind) -> Vec<Track> {
     all(answer, "musicResponsiveListItemRenderer")
         .into_iter()
+        .filter(|item| is(kind, item))
         .filter_map(list_track)
         .collect()
 }
@@ -23,6 +29,7 @@ pub fn tracks(answer: &Value) -> Vec<Track> {
 pub fn queue(answer: &Value) -> Vec<Track> {
     all(answer, "playlistPanelVideoRenderer")
         .into_iter()
+        .filter(|item| is(SearchKind::Songs, item))
         .filter_map(|item| {
             let details = runs(&item["longBylineText"]);
             let title = text(&item["title"])?;
@@ -34,17 +41,44 @@ pub fn queue(answer: &Value) -> Vec<Track> {
         .collect()
 }
 
+fn is(kind: SearchKind, item: &Value) -> bool {
+    let name = match kind {
+        SearchKind::Songs => SONG,
+        SearchKind::MusicVideos => MUSIC_VIDEO,
+    };
+    first(item, "musicVideoType").and_then(Value::as_str) == Some(name)
+}
+
+/// Languages, styles and moods.
+pub fn genres(answer: &Value) -> Vec<Genre> {
+    all(answer, "musicNavigationButtonRenderer")
+        .into_iter()
+        .filter_map(|button| {
+            let page = &button["clickCommand"]["browseEndpoint"];
+            Some(Genre {
+                title: text(&button["buttonText"])?,
+                page: page["browseId"].as_str()?.to_owned(),
+                choice: page["params"].as_str().map(str::to_owned),
+            })
+        })
+        .collect()
+}
+
 /// Rows of playlists. Rows with anything else are left out.
 pub fn shelves(answer: &Value) -> Vec<Shelf> {
-    all(answer, "musicCarouselShelfRenderer")
-        .into_iter()
-        .filter_map(|shelf| {
-            let playlists: Vec<Playlist> = all(&shelf["contents"], "musicTwoRowItemRenderer")
+    let rows = all(answer, "musicCarouselShelfRenderer").into_iter();
+    let rows = rows.map(|row| (row, &row["contents"]));
+    // The same with several lines of playlists.
+    let grids = all(answer, "gridRenderer").into_iter();
+    let grids = grids.map(|grid| (grid, &grid["items"]));
+    rows.chain(grids)
+        .filter_map(|(shelf, contents)| {
+            let mixes: Vec<Mix> = all(contents, "musicTwoRowItemRenderer")
                 .into_iter()
-                .filter_map(playlist)
+                .filter_map(mix)
                 .collect();
             let title = first(&shelf["header"], "title").and_then(text)?;
-            (!playlists.is_empty()).then_some(Shelf { title, playlists })
+            (!mixes.is_empty()).then_some(Shelf { title, mixes })
         })
         .collect()
 }
@@ -54,9 +88,9 @@ pub fn continuation(answer: &Value) -> Option<&str> {
     first(answer, "nextContinuationData")?["continuation"].as_str()
 }
 
-fn playlist(item: &Value) -> Option<Playlist> {
+fn mix(item: &Value) -> Option<Mix> {
     let id = item["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
-    Some(Playlist {
+    Some(Mix {
         id: id.strip_prefix("VL")?.to_owned(),
         title: text(&item["title"])?,
         detail: text(&item["subtitle"]),
@@ -220,6 +254,7 @@ mod tests {
             .collect();
         json!({ "contents": [{ "musicResponsiveListItemRenderer": {
             "playlistItemData": id,
+            "overlay": { "musicVideoType": SONG },
             "flexColumns": columns,
             "fixedColumns": fixed,
             "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": thumbnails } } },
@@ -244,7 +279,7 @@ mod tests {
             Value::Null,
             json!([{ "url": small, "width": 60 }]),
         );
-        let tracks = tracks(&answer);
+        let tracks = tracks(&answer, SearchKind::Songs);
         assert_eq!(tracks.len(), 1);
         let track = &tracks[0];
         assert_eq!(track.key().as_str(), "yt:id1");
@@ -269,7 +304,7 @@ mod tests {
             fixed,
             json!([]),
         );
-        let track = tracks(&answer).remove(0);
+        let track = tracks(&answer, SearchKind::Songs).remove(0);
         assert_eq!(track.album.as_deref(), Some("Air"));
         assert_eq!(track.duration_ms, Some(164_000));
         assert_eq!(track.artwork, None);
@@ -280,7 +315,7 @@ mod tests {
         let details = |runs| {
             let id = json!({ "videoId": "id" });
             let answer = item(id, &[vec![plain("T")], runs], Value::Null, Value::Null);
-            let track = tracks(&answer).remove(0);
+            let track = tracks(&answer, SearchKind::Songs).remove(0);
             (track.artist, track.duration_ms)
         };
         let dated = vec![
@@ -302,8 +337,11 @@ mod tests {
             Value::Null,
             Value::Null,
         );
-        assert_eq!(tracks(&answer), []);
-        assert_eq!(tracks(&json!({ "error": "something new" })), []);
+        assert_eq!(tracks(&answer, SearchKind::Songs), []);
+        assert_eq!(
+            tracks(&json!({ "error": "something new" }), SearchKind::Songs),
+            []
+        );
     }
 
     #[test]
@@ -327,9 +365,9 @@ mod tests {
         let shelves = shelves(&answer);
         assert_eq!(shelves.len(), 1);
         assert_eq!(shelves[0].title, "Moods");
-        assert_eq!(shelves[0].playlists.len(), 1);
-        assert_eq!(shelves[0].playlists[0].id, "list1");
-        assert_eq!(shelves[0].playlists[0].detail.as_deref(), Some("Rain, Sun"));
+        assert_eq!(shelves[0].mixes.len(), 1);
+        assert_eq!(shelves[0].mixes[0].id, "list1");
+        assert_eq!(shelves[0].mixes[0].detail.as_deref(), Some("Rain, Sun"));
         assert_eq!(continuation(&answer), Some("more"));
     }
 
@@ -337,6 +375,7 @@ mod tests {
     fn what_plays_next_is_read_too() {
         let answer = json!({ "playlistPanelVideoRenderer": {
             "videoId": "id3",
+            "navigationEndpoint": { "musicVideoType": SONG },
             "title": { "runs": [plain("Snow")] },
             "longBylineText": { "runs": [linked("Ice", "ARTIST"), plain(" • "), plain("9 views")] },
             "lengthText": { "runs": [plain("4:28")] },
@@ -351,6 +390,48 @@ mod tests {
         assert_eq!(track.duration_ms, Some(268_000));
         let url = "https://i.ytimg.com/medium".to_owned();
         assert_eq!(track.artwork, Some(Artwork::Url { url }));
+    }
+
+    #[test]
+    fn videos_podcasts_and_uploads_are_not_songs() {
+        for name in ["OMV", "UGC", "PODCAST_EPISODE", "OFFICIAL_SOURCE_MUSIC"] {
+            let id = json!({ "videoId": "id" });
+            let mut list = item(id, &[vec![plain("T")]], Value::Null, Value::Null);
+            let kind = json!(format!("MUSIC_VIDEO_TYPE_{name}"));
+            let found = &mut list["contents"][0]["musicResponsiveListItemRenderer"];
+            found["overlay"]["musicVideoType"] = kind.clone();
+            assert_eq!(tracks(&list, SearchKind::Songs), [], "{name}");
+            let videos = tracks(&list, SearchKind::MusicVideos);
+            assert_eq!(videos.len(), usize::from(name == "OMV"), "{name}");
+            let next = json!({ "playlistPanelVideoRenderer": {
+                "videoId": "id",
+                "title": { "runs": [plain("T")] },
+                "navigationEndpoint": { "musicVideoType": kind },
+            } });
+            assert_eq!(queue(&next), []);
+        }
+    }
+
+    #[test]
+    fn genres_and_their_pages_are_read() {
+        let button = json!({ "musicNavigationButtonRenderer": {
+            "buttonText": { "runs": [plain("Bengali")] },
+            "clickCommand": { "browseEndpoint": { "browseId": "FEgenre", "params": "abc" } },
+        } });
+        let found = genres(&json!([button, { "musicNavigationButtonRenderer": {} }]));
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].title.as_str(), found[0].page.as_str()),
+            ("Bengali", "FEgenre")
+        );
+        assert_eq!(found[0].choice.as_deref(), Some("abc"));
+        let card = json!({ "musicTwoRowItemRenderer": {
+            "title": { "runs": [plain("Hits")] },
+            "navigationEndpoint": { "browseEndpoint": { "browseId": "VLx" } },
+        } });
+        let header = json!({ "gridHeaderRenderer": { "title": { "runs": [plain("Featured")] } } });
+        let grid = json!({ "gridRenderer": { "header": header, "items": [card] } });
+        assert_eq!(shelves(&grid)[0].mixes[0].title, "Hits");
     }
 
     #[test]

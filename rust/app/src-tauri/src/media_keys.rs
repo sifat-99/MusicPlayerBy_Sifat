@@ -54,7 +54,7 @@ fn obey(player: &Player, event: MediaControlEvent) {
         MediaControlEvent::Toggle => player.resume(),
         MediaControlEvent::Next => player.next(),
         MediaControlEvent::Previous => player.previous(),
-        MediaControlEvent::Stop => player.stop(),
+        MediaControlEvent::Stop => player.pause(),
         MediaControlEvent::SetPosition(MediaPosition(position)) => player.seek(position),
         _ => {}
     }

@@ -8,7 +8,7 @@ use zofio_core::Artwork;
 use zofio_core::ipc::{PlayerState, events};
 
 use crate::library::{self, Library};
-use crate::playback;
+use crate::{keeper, playback};
 
 pub fn connect(app: &AppHandle) -> Result<(), PluginInvokeError> {
     app.state::<Mobile>().listen(app, obey)
@@ -22,7 +22,12 @@ fn obey(app: &AppHandle, event: Event) {
         Event::Pause => player.pause(),
         Event::Next => player.next(),
         Event::Previous => player.previous(),
-        Event::Stop => player.stop(),
+        // Nothing is lost when a car, a watch or a headset stops the music.
+        Event::Stop => player.pause(),
+        Event::Close => {
+            player.pause();
+            keeper::save_now(app);
+        }
         Event::Seek { position_ms } => player.seek(std::time::Duration::from_millis(position_ms)),
         Event::Shown => {
             playback::set_window_hidden(false);
@@ -32,7 +37,10 @@ fn obey(app: &AppHandle, event: Event) {
                 library::rescan(app);
             }
         }
-        Event::Hidden => playback::set_window_hidden(true),
+        Event::Hidden => {
+            playback::set_window_hidden(true);
+            keeper::save_now(app);
+        }
         Event::SongsChanged => library::rescan(app),
     }
 }

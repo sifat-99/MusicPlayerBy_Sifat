@@ -1,8 +1,8 @@
 //! Asks YouTube Music for a little of everything, to see whether its answers are still
 //! understood: `cargo run -p zofio-online --example ask -- "a song"`
 
+use zofio_core::Track;
 use zofio_core::youtube::SearchKind;
-use zofio_core::{Source, Track};
 use zofio_online::{OnlineError, YouTubeMusic};
 
 fn show(name: &str, tracks: &[Track]) {
@@ -26,17 +26,26 @@ fn main() -> Result<(), OnlineError> {
     let music = YouTubeMusic::default();
     let songs = music.search(&text, SearchKind::Songs)?;
     show("Songs", &songs);
-    show("Videos", &music.search(&text, SearchKind::Videos)?);
-    if let Some(Source::Online { video_id }) = songs.first().map(|song| &song.source) {
-        show("Similar", &music.similar(video_id)?);
+    show(
+        "Music videos",
+        &music.search(&text, SearchKind::MusicVideos)?,
+    );
+    if let Some(song) = songs.first() {
+        show("Similar", &music.similar(song)?);
     }
     let home = music.home()?;
-    show("Hits", &home.hits);
+    show("Popular", &home.popular);
     for shelf in &home.shelves {
-        println!("{}: {} playlists", shelf.title, shelf.playlists.len());
+        println!("{}: {} mixes", shelf.title, shelf.mixes.len());
     }
-    if let Some(playlist) = home.shelves.iter().flat_map(|s| &s.playlists).next() {
-        show(&playlist.title, &music.playlist(&playlist.id)?);
+    if let Some(mix) = home.shelves.iter().flat_map(|s| &s.mixes).next() {
+        show(&mix.title, &music.mix(&mix.id)?);
+    }
+    println!("{} genres", home.genres.len());
+    if let Some(genre) = home.genres.iter().find(|genre| genre.title == "Bengali") {
+        for shelf in music.genre(genre)? {
+            println!("    {}: {} mixes", shelf.title, shelf.mixes.len());
+        }
     }
     Ok(())
 }

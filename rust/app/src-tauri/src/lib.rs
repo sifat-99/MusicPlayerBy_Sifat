@@ -4,6 +4,7 @@
 mod android;
 mod artwork;
 mod commands;
+mod keeper;
 mod library;
 #[cfg(desktop)]
 mod media_keys;
@@ -13,9 +14,10 @@ mod player_page;
 
 use std::error::Error;
 
-use tauri::{App, Manager};
+use tauri::{App, Manager, RunEvent};
 use zofio_audio::Player;
 
+use crate::keeper::{Keeper, SleepTimer};
 use crate::library::Library;
 use crate::online::Online;
 
@@ -44,9 +46,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::start,
             commands::play,
+            commands::enqueue,
             commands::queue,
             commands::control,
             commands::toggle_favorite,
+            commands::add_playlist,
+            commands::save_playlist,
+            commands::delete_playlist,
             commands::save_settings,
             commands::rescan,
             commands::pick_folder,
@@ -55,14 +61,26 @@ pub fn run() {
             commands::open_outside,
             online::online_home,
             online::online_search,
-            online::online_playlist,
+            online::online_mix,
+            online::online_genre,
             online::online_similar,
+            keeper::save_online_session,
+            keeper::save_online_progress,
+            keeper::played_online,
+            keeper::sleep_after,
         ])
         .setup(setup)
-        .run(tauri::generate_context!());
-    if let Err(error) = result {
-        eprintln!("ZOFIO could not start: {error}");
-        std::process::exit(1);
+        .build(tauri::generate_context!());
+    match result {
+        Ok(app) => app.run(|app, event| {
+            if let RunEvent::Exit = event {
+                keeper::save_now(app);
+            }
+        }),
+        Err(error) => {
+            eprintln!("ZOFIO could not start: {error}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -70,11 +88,15 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let paths = app.path();
     // Phones list the songs in all of their folders themselves.
     let main_folder = paths.audio_dir().ok().filter(|_| cfg!(desktop));
-    let library = Library::open(&paths.app_data_dir()?, main_folder)?;
+    let data_folder = paths.app_data_dir()?;
+    let library = Library::open(&data_folder, main_folder)?;
     let (player, events) = Player::new();
     app.manage(library);
     app.manage(player);
-    app.manage(Online::start());
+    app.manage(Keeper::default());
+    app.manage(SleepTimer::default());
+    keeper::restore(app.handle());
+    app.manage(Online::start(data_folder.join("home.json")));
     #[cfg(desktop)]
     media_keys::connect(app.handle());
     #[cfg(target_os = "android")]

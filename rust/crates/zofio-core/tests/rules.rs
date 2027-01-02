@@ -4,7 +4,7 @@ use zofio_core::filename::download_name;
 use zofio_core::library::{
     by_album, by_artist, by_folder, letter_positions, quick_picks, search, sort_by_title, visible,
 };
-use zofio_core::{AppVersion, Favorites, Queue, Settings, Source, Track, folder};
+use zofio_core::{AppVersion, Favorites, Queue, Repeat, Settings, Source, Track, folder};
 
 fn file(path: &str, title: &str) -> Track {
     Track::new(Source::File { path: path.into() }, title)
@@ -101,6 +101,83 @@ fn shuffle_really_changes_the_order_and_can_be_undone() {
         titles(queue.upcoming()),
         titles(&numbered(20)[current + 1..])
     );
+}
+
+#[test]
+fn repeating_goes_on_after_the_end() {
+    let mut queue = Queue::default();
+    queue.set_repeat(Repeat::All);
+    assert_eq!(queue.upcoming().count(), 0);
+    assert_eq!(queue.advance(), None);
+    assert_eq!(queue.go_back(), None);
+    queue.play(numbered(3), 2, 1);
+    assert_eq!(titles(queue.upcoming().take(4)), ["0", "1", "2", "0"]);
+    assert_eq!(queue.follow().unwrap().title, "0");
+    assert_eq!(queue.go_back().unwrap().title, "2");
+
+    queue.set_repeat(Repeat::One);
+    assert_eq!(titles(queue.upcoming().take(2)), ["2", "2"]);
+    assert_eq!(queue.follow().unwrap().title, "2");
+    assert_eq!(queue.advance().unwrap().title, "0", "the user can move on");
+}
+
+#[test]
+fn songs_can_be_added_and_taken_out() {
+    for shuffle in [false, true] {
+        let mut queue = Queue::default();
+        queue.set_shuffle(shuffle, 1);
+        queue.play(numbered(5), 2, 1);
+        queue.insert_next(vec![file("/x.mp3", "x"), file("/y.mp3", "y")]);
+        queue.append(vec![file("/z.mp3", "z")], 1);
+        assert_eq!(queue.current().unwrap().title, "2");
+        assert_eq!(titles(queue.upcoming().take(2)), ["x", "y"]);
+        assert_eq!(titles(queue.upcoming()).last(), Some(&"z"));
+
+        let find = |queue: &Queue, title: &str| {
+            let found = queue.play_order().find(|(_, track)| track.title == title);
+            found.map(|(index, _)| index)
+        };
+        assert!(!queue.remove(find(&queue, "2").unwrap()), "it plays");
+        assert!(!queue.remove(99));
+        for title in ["x", "0", "4"] {
+            assert!(queue.remove(find(&queue, title).unwrap()));
+            assert_eq!(queue.current().unwrap().title, "2");
+            assert_eq!(find(&queue, title), None);
+        }
+        assert_eq!(queue.peek_next().unwrap().title, "y");
+        assert_eq!(queue.tracks().len(), 5);
+        queue.set_shuffle(false, 1);
+        assert_eq!(titles(queue.tracks()), ["1", "2", "y", "3", "z"]);
+        assert_eq!(titles(queue.upcoming()), ["y", "3", "z"]);
+    }
+    let mut queue = Queue::default();
+    queue.insert_next(numbered(2));
+    assert_eq!(queue.current().unwrap().title, "0");
+}
+
+#[test]
+fn a_saved_queue_is_the_same_and_a_damaged_one_is_refused() {
+    let mut queue = Queue::default();
+    queue.set_shuffle(true, 7);
+    queue.play(numbered(6), 3, 7);
+    queue.advance();
+    queue.set_repeat(Repeat::All);
+    let saved = serde_json::to_value(&queue).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Queue>(saved.clone()).unwrap(),
+        queue
+    );
+    let empty = serde_json::to_value(Queue::default()).unwrap();
+    assert!(serde_json::from_value::<Queue>(empty).is_ok());
+    for (part, value) in [
+        ("order", serde_json::json!([0, 1, 2, 3, 4, 4])),
+        ("order", serde_json::json!([0, 1])),
+        ("position", serde_json::json!(6)),
+    ] {
+        let mut damaged = saved.clone();
+        damaged[part] = value;
+        assert!(serde_json::from_value::<Queue>(damaged).is_err(), "{part}");
+    }
 }
 
 #[test]

@@ -12,35 +12,64 @@ use zofio_core::ipc::{
     LibraryState, Notice, OutsidePage, PlayerCommand, PlayerState, PlayerStatus, QueueEntry,
     StartState, events,
 };
-use zofio_core::youtube::{OnlineHome, Playlist, SearchKind};
-use zofio_core::{Settings, Source, Track, TrackKey, library};
+use zofio_core::youtube::{FrameEvent, Genre, Mix, OnlineHome, SearchKind, Shelf};
+use zofio_core::{Listening, Playlist, Session, Settings, Track, TrackKey, library};
 
 use crate::bridge;
+use crate::color::Mood;
 use crate::online::Online;
+use crate::sheet::Sheet;
+use crate::stage::Stage;
 
 pub type Songs = Arc<Vec<Track>>;
 
-const NOTICE_TIME: Duration = Duration::from_secs(5);
+const NOTICE_TIME: Duration = Duration::from_secs(4);
 /// How long to wait for the next letter before searching online.
-const TYPING_TIME: Duration = Duration::from_millis(400);
+const TYPING_TIME: Duration = Duration::from_millis(350);
+/// How long pages take to leave. Also in `style.css`.
+const LEAVE_TIME: Duration = Duration::from_millis(280);
+/// How often the position in an online song is saved.
+const SAVE_TIME: Duration = Duration::from_secs(10);
+/// How many searches are remembered.
+const MAX_SEARCHES: usize = 12;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Home,
+    Search,
+    Library,
+}
+
+/// A page on top of a tab's main page.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Page {
-    Home,
-    Songs,
-    Library,
-    Folders,
+    // On YouTube Music.
+    Genre(Genre),
+    Mix(Mix),
+    // The user's own.
     Favorites,
-    Settings,
-    Effects {
-        from_player: bool,
-    },
+    Recent,
+    Playlist(i64),
+    // On this device.
+    Songs,
+    Artists,
+    Albums,
+    Folders,
     Folder(String),
     Artist(Option<String>),
     /// The album that contains this track.
     Album(TrackKey),
-    /// On YouTube Music.
-    Playlist(Playlist),
+    Settings,
+    Effects,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenPage {
+    pub id: u32,
+    pub tab: Tab,
+    pub page: Page,
+    /// It is gone for the user, but still moves out of sight.
+    pub is_leaving: bool,
 }
 
 /// Something that comes from the internet.
@@ -66,29 +95,42 @@ pub struct App {
     /// Oldest first.
     pub favorites: RwSignal<Vec<Track>>,
     favorite_set: Memo<HashSet<TrackKey>>,
+    pub playlists: RwSignal<Vec<Playlist>>,
+    /// Newest first.
+    pub recent: RwSignal<Vec<Track>>,
     /// What plays, whether online or from the device.
     pub player: RwSignal<PlayerState>,
     pub online: Online,
+    pub track: Memo<Option<Track>>,
     pub current: Memo<Option<TrackKey>>,
     pub playing: Memo<bool>,
     /// In the order it plays.
     pub queue: RwSignal<Arc<Vec<QueueEntry>>>,
+    /// When playback will pause, in milliseconds since 1970.
+    pub sleep_at: RwSignal<Option<f64>>,
     pub version: RwSignal<String>,
     pub is_phone: RwSignal<bool>,
+    /// Whether the window has room for the layout with a sidebar.
+    pub is_wide: RwSignal<bool>,
     pub notice: RwSignal<Option<Notice>>,
-    /// The open page, on top of the ones to go back to.
-    pages: RwSignal<Vec<Page>>,
+
+    pub tab: RwSignal<Tab>,
+    /// The open pages of all tabs, the newest last.
+    pub pages: RwSignal<Vec<OpenPage>>,
+    next_page: StoredValue<u32>,
     pub player_open: RwSignal<bool>,
-    // Pages are rebuilt when they open, so what they have to remember is kept here.
-    pub library_shows_albums: RwSignal<bool>,
-    pub home_search: RwSignal<String>,
-    pub songs_search: RwSignal<String>,
-    pub quick_picks_seed: RwSignal<u64>,
+    pub sheet: RwSignal<Option<Sheet>>,
+    pub stage: Stage,
+    pub mood: RwSignal<Mood>,
+
     pub home: RwSignal<Loading<OnlineHome>>,
     /// Online songs like one that the user knows.
     pub picks: RwSignal<Songs>,
-    pub search_kind: RwSignal<SearchKind>,
+    pub search: RwSignal<String>,
+    /// Whether to look for music videos, if the settings allow that.
+    pub wants_videos: RwSignal<bool>,
     pub results: RwSignal<Loading<Songs>>,
+    pub past_searches: RwSignal<Vec<String>>,
     /// Counts the searches, because an older one may be answered later.
     searches: StoredValue<u32>,
 }
@@ -97,8 +139,18 @@ pub fn random_seed() -> u64 {
     js_sys::Math::random().to_bits()
 }
 
+pub fn random_index(length: usize) -> usize {
+    (js_sys::Math::random() * length as f64) as usize
+}
+
 pub fn use_app() -> App {
     expect_context()
+}
+
+/// Matches the width in `style.css` from which there is a sidebar.
+fn is_wide() -> bool {
+    let width = window().inner_width().ok().and_then(|width| width.as_f64());
+    width.is_some_and(|width| width >= 800.0)
 }
 
 impl App {
@@ -109,6 +161,7 @@ impl App {
         let favorites = RwSignal::new(Vec::new());
         let player = RwSignal::new(PlayerState::default());
         let online = Online::new();
+        let track = Memo::new(move |_| player.with(|now| now.track.clone()));
         let app = Self {
             started: RwSignal::new(false),
             songs: Memo::new(move |_| {
@@ -124,24 +177,32 @@ impl App {
             favorite_set: Memo::new(move |_| {
                 favorites.with(|favorites| favorites.iter().map(Track::key).collect())
             }),
+            playlists: RwSignal::new(Vec::new()),
+            recent: RwSignal::new(Vec::new()),
             player,
             online,
-            current: Memo::new(move |_| player.with(|now| Some(now.track.as_ref()?.key()))),
+            track,
+            current: Memo::new(move |_| track.with(|track| track.as_ref().map(Track::key))),
             playing: Memo::new(move |_| player.with(|now| now.status == PlayerStatus::Playing)),
             queue: RwSignal::new(Arc::default()),
+            sleep_at: RwSignal::new(None),
             version: RwSignal::new(String::new()),
             is_phone: RwSignal::new(false),
+            is_wide: RwSignal::new(is_wide()),
             notice: RwSignal::new(None),
-            pages: RwSignal::new(vec![Page::Home]),
+            tab: RwSignal::new(Tab::Home),
+            pages: RwSignal::new(Vec::new()),
+            next_page: StoredValue::new(0),
             player_open: RwSignal::new(false),
-            library_shows_albums: RwSignal::new(false),
-            home_search: RwSignal::new(String::new()),
-            songs_search: RwSignal::new(String::new()),
-            quick_picks_seed: RwSignal::new(random_seed()),
+            sheet: RwSignal::new(None),
+            stage: Stage::new(),
+            mood: RwSignal::new(Mood::of_color(Settings::default().accent_color)),
             home: RwSignal::new(Loading::Waiting),
             picks: RwSignal::new(Songs::default()),
-            search_kind: RwSignal::new(SearchKind::Songs),
+            search: RwSignal::new(String::new()),
+            wants_videos: RwSignal::new(false),
             results: RwSignal::new(Loading::Waiting),
+            past_searches: RwSignal::new(bridge::remembered("searches").unwrap_or_default()),
             searches: StoredValue::new(0),
         };
         bridge::listen(events::PLAYER, move |now: PlayerState| {
@@ -161,6 +222,12 @@ impl App {
             });
         });
         bridge::listen(events::NOTICE, move |notice| app.show(notice));
+        bridge::listen(events::RECENT, move |recent| app.recent.set(recent));
+        let _ = window_event_listener(leptos::ev::resize, move |_| {
+            if app.is_wide.get_untracked() != is_wide() {
+                app.is_wide.set(is_wide());
+            }
+        });
 
         let revision = Memo::new(move |_| {
             let revision = player.with(|now| now.queue_revision);
@@ -178,22 +245,69 @@ impl App {
                 }
             });
         });
+        app.follow_mood();
         app.connect_online();
+        app.keep_online_session();
         app.request("start", NoArguments {}, move |state: StartState| {
             app.settings.set(state.settings);
             app.favorites.set(state.favorites);
+            app.playlists.set(state.playlists);
+            app.recent.set(state.recent);
             app.library.set(state.library);
             app.player.set(state.player);
             app.version.set(state.version);
             app.is_phone.set(state.is_phone);
             app.online.page.set(state.player_page);
+            if let Some(session) = state.online_session {
+                app.online
+                    .player
+                    .update_value(|player| player.restore(session));
+                app.online.is_active.set(true);
+                app.show_online();
+            }
             if state.is_phone {
                 bridge::on_back_button(move || app.go_back_or_leave());
             }
             app.started.set(true);
-            app.load_home();
+            let has_home = state.home.is_some();
+            if let Some(home) = state.home {
+                app.home.set(Loading::Done(home));
+                app.pick_again();
+            }
+            if !(has_home && state.is_home_fresh) {
+                app.load_home();
+            }
         });
         app
+    }
+
+    /// Takes the app's colours from the cover of each song.
+    fn follow_mood(self) {
+        let wanted = Memo::new(move |_| {
+            let (from_cover, color) = self
+                .settings
+                .with(|settings| (settings.cover_colors, settings.accent_color));
+            let artwork = self.track.with(|track| track.as_ref()?.artwork.clone());
+            (artwork.filter(|_| from_cover), color)
+        });
+        Effect::new(move || {
+            let (artwork, color) = wanted.get();
+            let Some(address) = artwork.and_then(|artwork| bridge::picture(&artwork, 60)) else {
+                self.mood.set(Mood::of_color(color));
+                return;
+            };
+            spawn_local(async move {
+                let mood = bridge::read_pixels(&address)
+                    .await
+                    .map_or(Mood::of_color(color), |pixels| Mood::of_picture(&pixels));
+                // Another song may have come in the meantime.
+                let (artwork, _) = wanted.get_untracked();
+                let now = artwork.and_then(|artwork| bridge::picture(&artwork, 60));
+                if now.as_ref() == Some(&address) {
+                    self.mood.set(mood);
+                }
+            });
+        });
     }
 
     // --- Requests ---
@@ -213,6 +327,21 @@ impl App {
                     self.show(Notice { text, is_error });
                 }
             }
+        });
+    }
+
+    /// Asks for something from the internet, and puts the answer or the reason why there is
+    /// none into `into`.
+    fn fetch<T: DeserializeOwned + Send + Sync + 'static>(
+        command: &'static str,
+        arguments: impl Serialize + 'static,
+        into: RwSignal<Loading<T>>,
+    ) {
+        into.set(Loading::Waiting);
+        spawn_local(async move {
+            let answer = bridge::call(command, &arguments).await;
+            // The page may be closed by now.
+            let _ = into.try_set(answer.map_or_else(Loading::Failed, Loading::Done));
         });
     }
 
@@ -248,26 +377,75 @@ impl App {
     }
 
     /// What tapping a song does: play it or, if it is playing already, show the player.
-    /// On phones the player opens either way, as there is little else to see.
     pub fn choose(self, songs: &[Track], index: usize) {
         let Some(song) = songs.get(index) else { return };
-        let is_current = self.current.get_untracked() == Some(song.key());
-        if !is_current {
-            self.play(songs, index);
-        }
-        if is_current || is_narrow() {
+        if self.current.get_untracked() == Some(song.key()) {
             self.player_open.set(true);
+        } else {
+            self.play(songs, index);
         }
     }
 
-    pub fn shuffle_all(self) {
-        let songs = self.songs.get_untracked();
-        self.stop_online();
-        self.control(PlayerCommand::Shuffle(true));
-        self.play(
-            &songs,
-            (js_sys::Math::random() * songs.len() as f64) as usize,
-        );
+    /// Plays all songs, in order or not.
+    pub fn play_all(self, songs: &[Track], shuffle: bool) {
+        let start = if shuffle {
+            random_index(songs.len())
+        } else {
+            0
+        };
+        let Some(first) = songs.get(start) else {
+            return;
+        };
+        if first.is_online() {
+            let command = PlayerCommand::Shuffle(shuffle);
+            self.online
+                .player
+                .update_value(|player| drop(player.control(command, random_seed())));
+        } else {
+            self.control_device(PlayerCommand::Shuffle(shuffle));
+        }
+        self.play(songs, start);
+    }
+
+    /// Adds songs after the current one, or at the end of the queue.
+    pub fn enqueue(self, songs: Vec<Track>, is_next: bool) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Enqueue {
+            keys: Vec<TrackKey>,
+            is_next: bool,
+        }
+        let Some(first) = songs.first() else { return };
+        let is_online = first.is_online();
+        let now = self.track.with_untracked(|track| {
+            let track = track.as_ref();
+            track.map(Track::is_online)
+        });
+        match now {
+            None => return self.play(&songs, 0),
+            Some(now) if now != is_online => {
+                return self.tell(
+                    "Online songs and songs on this device cannot be in one queue.",
+                    true,
+                );
+            }
+            Some(true) => {
+                self.online
+                    .player
+                    .update_value(|player| player.enqueue(songs, is_next, random_seed()));
+                self.show_online();
+            }
+            Some(false) => {
+                let keys = songs.iter().map(Track::key).collect();
+                self.request("enqueue", Enqueue { keys, is_next }, |()| {});
+            }
+        }
+        let text = if is_next {
+            "Plays next"
+        } else {
+            "Added to the queue"
+        };
+        self.tell(text, false);
     }
 
     pub fn control(self, command: PlayerCommand) {
@@ -294,6 +472,31 @@ impl App {
         });
     }
 
+    /// Pauses after this time. `None` forgets about it.
+    pub fn sleep_after(self, minutes: Option<u32>) {
+        #[derive(Serialize)]
+        struct Sleep {
+            minutes: Option<u32>,
+        }
+        // The background part pauses songs on the device, also while nobody looks.
+        self.request("sleep_after", Sleep { minutes }, |()| {});
+        let end = minutes.map(|minutes| js_sys::Date::now() + f64::from(minutes) * 60_000.0);
+        self.sleep_at.set(end);
+        let Some(minutes) = minutes else { return };
+        self.tell(&format!("Pauses in {minutes} minutes"), false);
+        set_timeout(
+            move || {
+                if self.sleep_at.get_untracked() == end {
+                    self.sleep_at.set(None);
+                    if self.playing.get_untracked() {
+                        self.control(PlayerCommand::Pause);
+                    }
+                }
+            },
+            Duration::from_secs(u64::from(minutes) * 60),
+        );
+    }
+
     pub fn is_favorite(self, key: &TrackKey) -> bool {
         self.favorite_set.with(|favorites| favorites.contains(key))
     }
@@ -305,6 +508,45 @@ impl App {
         }
         self.request("toggle_favorite", Toggle { track }, move |favorites| {
             self.favorites.set(favorites);
+        });
+    }
+
+    pub fn add_playlist(self, name: String, tracks: Vec<Track>) {
+        #[derive(Serialize)]
+        struct Add {
+            name: String,
+            tracks: Vec<Track>,
+        }
+        let text = format!("{name} is ready");
+        self.request("add_playlist", Add { name, tracks }, move |playlists| {
+            self.playlists.set(playlists);
+            self.tell(&text, false);
+        });
+    }
+
+    /// Changes one of the user's playlists.
+    pub fn change_playlist(self, id: i64, change: impl FnOnce(&mut Playlist)) {
+        #[derive(Serialize)]
+        struct Save {
+            playlist: Playlist,
+        }
+        let playlist = self
+            .playlists
+            .with_untracked(|playlists| playlists.iter().find(|list| list.id == id).cloned());
+        let Some(mut playlist) = playlist else { return };
+        change(&mut playlist);
+        self.request("save_playlist", Save { playlist }, move |playlists| {
+            self.playlists.set(playlists);
+        });
+    }
+
+    pub fn delete_playlist(self, id: i64) {
+        #[derive(Serialize)]
+        struct Delete {
+            id: i64,
+        }
+        self.request("delete_playlist", Delete { id }, move |playlists| {
+            self.playlists.set(playlists);
         });
     }
 
@@ -365,12 +607,19 @@ impl App {
     fn connect_online(self) {
         let online = self.online;
         online.listen(move |message| {
+            let is_seen = matches!(
+                message.event,
+                FrameEvent::Playing | FrameEvent::Paused | FrameEvent::Waiting
+            );
             let reaction = online
                 .player
                 .try_update_value(|player| player.hear(message));
             let Some(reaction) = reaction.filter(|_| online.is_active.get_untracked()) else {
                 return;
             };
+            if is_seen {
+                online.has_picture.set(true);
+            }
             online.send(reaction.command);
             self.show_online();
             if let Some((text, is_error)) = reaction.notice {
@@ -386,12 +635,13 @@ impl App {
             if document().hidden() {
                 was_paused.set_value(self.playing.get_untracked());
                 self.control_online(PlayerCommand::Pause);
+                self.save_online_progress();
             } else if was_paused.get_value() {
                 was_paused.set_value(false);
-                self.show(Notice {
-                    text: "Online songs pause while ZOFIO is not on the screen.".to_owned(),
-                    is_error: false,
-                });
+                self.tell(
+                    "Online songs pause while ZOFIO is not on the screen.",
+                    false,
+                );
             }
         });
         let _ = window_event_listener(leptos::ev::online, move |_| {
@@ -401,8 +651,8 @@ impl App {
         });
         // Searches a moment after the last letter.
         let wanted = Memo::new(move |_| {
-            let text = self.home_search.with(|text| text.trim().to_owned());
-            (text, self.search_kind.get())
+            let text = self.search.with(|text| text.trim().to_owned());
+            (text, self.search_kind())
         });
         let waiting = StoredValue::new(None::<TimeoutHandle>);
         Effect::new(move || {
@@ -422,10 +672,7 @@ impl App {
     fn play_online(self, songs: Vec<Track>, start: usize) {
         let online = self.online;
         if online.page.with_untracked(Option::is_none) {
-            let text = "Online songs cannot be played on this device.".to_owned();
-            let is_error = true;
-            self.show(Notice { text, is_error });
-            return;
+            return self.tell("Online songs cannot be played on this device.", true);
         }
         let command = online
             .player
@@ -463,6 +710,7 @@ impl App {
             .try_update_value(|player| player.control(PlayerCommand::Stop, 0));
         online.send(command.flatten());
         online.is_active.set(false);
+        online.is_loaded.set(false);
         self.player.set(PlayerState::default());
     }
 
@@ -470,24 +718,26 @@ impl App {
     fn show_online(self) {
         #[derive(Serialize)]
         struct Similar {
-            video: String,
+            track: Track,
         }
         let online = self.online;
-        let (state, last) = online
-            .player
-            .with_value(|player| (player.state(), player.needs_more().map(str::to_owned)));
+        let (state, is_loaded, last) = online.player.with_value(|player| {
+            let last = player.needs_more().map(str::to_owned);
+            (player.state(), player.is_loaded(), last)
+        });
+        let track = state.track.clone();
+        if online.is_loaded.get_untracked() != is_loaded {
+            online.is_loaded.set(is_loaded);
+        }
         self.player.set(state);
-        let Some(video) = last.filter(|last| online.extended.get_value().as_ref() != Some(last))
-        else {
-            return;
-        };
+        let last = last
+            .filter(|last| is_loaded && online.extended.get_value().as_ref() != Some(last))
+            .zip(track);
+        let Some((video, track)) = last else { return };
         online.extended.set_value(Some(video.clone()));
         spawn_local(async move {
-            let request = Similar {
-                video: video.clone(),
-            };
             // Without an answer the music just ends after this song.
-            if let Ok(songs) = bridge::call("online_similar", &request).await {
+            if let Ok(songs) = bridge::call("online_similar", &Similar { track }).await {
                 online
                     .player
                     .update_value(|player| player.extend(&video, songs, random_seed()));
@@ -498,63 +748,140 @@ impl App {
         });
     }
 
+    /// Lets the background part remember what plays online, for the next start.
+    fn keep_online_session(self) {
+        #[derive(Serialize)]
+        struct Save {
+            session: Option<Session>,
+        }
+        #[derive(Serialize)]
+        struct Played {
+            track: Track,
+        }
+        let online = self.online;
+        let queue = Memo::new(move |_| {
+            self.player.with(|now| {
+                let choices = (now.queue_revision, now.shuffle, now.repeat);
+                (online.is_active.get(), choices)
+            })
+        });
+        Effect::watch(
+            move || queue.get(),
+            move |_, before, _| {
+                let session = online.player.with_value(|player| player.session());
+                // While songs on the device play, the background part saves those.
+                if session.is_some() || before.is_some_and(|(was_online, _)| *was_online) {
+                    self.request("save_online_session", Save { session }, |()| {});
+                }
+            },
+            false,
+        );
+        let place = Memo::new(move |_| self.player.with(|now| (now.place, now.status)));
+        Effect::watch(
+            move || place.get(),
+            move |_, _, _| self.save_online_progress(),
+            false,
+        );
+        set_interval(
+            move || {
+                if self.playing.get_untracked() {
+                    self.save_online_progress();
+                }
+            },
+            SAVE_TIME,
+        );
+        let listening = StoredValue::new(Listening::default());
+        Effect::new(move || {
+            if !online.is_active.get() {
+                return;
+            }
+            let song = self
+                .player
+                .with(|now| listening.try_update_value(|listening| listening.hear(now)));
+            if let Some(track) = song.flatten() {
+                self.request("played_online", Played { track }, |()| {});
+            }
+        });
+    }
+
+    fn save_online_progress(self) {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Save {
+            place: usize,
+            position_ms: u64,
+        }
+        if self.online.is_active.get_untracked() {
+            let (place, position_ms) = self
+                .player
+                .with_untracked(|now| (now.place, now.position_ms));
+            let save = Save { place, position_ms };
+            self.request("save_online_progress", save, |()| {});
+        }
+    }
+
+    /// Gets a new Home. Until it is there, the old one stays.
     pub fn load_home(self) {
-        self.home.set(Loading::Waiting);
+        let has_home = matches!(self.home.get_untracked(), Loading::Done(_));
+        if !has_home {
+            self.home.set(Loading::Waiting);
+        }
         spawn_local(async move {
-            let home = bridge::call("online_home", &NoArguments {}).await;
-            self.home
-                .set(home.map_or_else(Loading::Failed, Loading::Done));
+            match bridge::call("online_home", &NoArguments {}).await {
+                Ok(home) => self.home.set(Loading::Done(home)),
+                Err(_) if has_home => {}
+                Err(text) => self.home.set(Loading::Failed(text)),
+            }
             if self.picks.with_untracked(|picks| picks.is_empty()) {
                 self.pick_again();
             }
         });
     }
 
-    /// Fills the quick picks with songs like one of the favorites, or like one of the hits.
+    /// Fills the quick picks with songs like one that was played or is a favorite, or like one
+    /// of the popular songs.
     pub fn pick_again(self) {
         #[derive(Serialize)]
         struct Similar {
-            video: String,
+            track: Track,
         }
-        let any = |songs: &[Track]| {
-            let online: Vec<&String> = songs
-                .iter()
-                .filter_map(|song| match &song.source {
-                    Source::Online { video_id } => Some(video_id),
-                    _ => None,
-                })
-                .collect();
-            let index = (js_sys::Math::random() * online.len() as f64) as usize;
-            online.get(index).map(|video| (*video).clone())
-        };
-        let video = self
-            .favorites
-            .with_untracked(|songs| any(songs))
-            .or_else(|| {
-                self.home.with_untracked(|home| match home {
-                    Loading::Done(home) => any(&home.hits),
-                    _ => None,
-                })
-            });
-        let Some(video) = video else { return };
+        let mut known = self.recent.get_untracked();
+        known.extend(self.favorites.get_untracked());
+        known.retain(Track::is_online);
+        if known.is_empty()
+            && let Loading::Done(home) = self.home.get_untracked()
+        {
+            known = home.popular;
+        }
+        if known.is_empty() {
+            return;
+        }
+        let track = known.swap_remove(random_index(known.len()));
         spawn_local(async move {
-            if let Ok(songs) = bridge::call("online_similar", &Similar { video }).await {
+            if let Ok(songs) = bridge::call("online_similar", &Similar { track }).await {
                 self.picks.set(songs);
             }
         });
     }
 
-    /// Searches online for what is in Home's search box.
+    fn search_kind(self) -> SearchKind {
+        let is_allowed = self.settings.with(|settings| settings.music_videos);
+        if is_allowed && self.wants_videos.get() {
+            SearchKind::MusicVideos
+        } else {
+            SearchKind::Songs
+        }
+    }
+
+    /// Searches online for what is in the search box.
     pub fn search_again(self) {
         #[derive(Serialize)]
         struct Search {
             text: String,
             kind: SearchKind,
         }
-        let text = self
-            .home_search
-            .with_untracked(|text| text.trim().to_owned());
-        let kind = self.search_kind.get_untracked();
+        let kind = untrack(|| self.search_kind());
+        let text = self.search.with_untracked(|text| text.trim().to_owned());
         let number = self.searches.get_value() + 1;
         self.searches.set_value(number);
         self.results.set(Loading::Waiting);
@@ -567,92 +894,139 @@ impl App {
         });
     }
 
-    pub fn load_playlist(self, id: &str, into: RwSignal<Loading<Songs>>) {
+    /// Call this when a search was useful.
+    pub fn remember_search(self) {
+        let text = self.search.with_untracked(|text| text.trim().to_owned());
+        if text.is_empty() {
+            return;
+        }
+        self.past_searches.update(|past| {
+            past.retain(|other| other.to_lowercase() != text.to_lowercase());
+            past.insert(0, text);
+            past.truncate(MAX_SEARCHES);
+        });
+        bridge::remember("searches", &self.past_searches.get_untracked());
+    }
+
+    pub fn forget_searches(self) {
+        self.past_searches.set(Vec::new());
+        bridge::remember("searches", &Vec::<String>::new());
+    }
+
+    /// Shows what there is of an artist, or anything else that can be searched for.
+    pub fn search_for(self, text: String) {
+        self.search.set(text);
+        self.sheet.set(None);
+        self.player_open.set(false);
+        self.show_tab(Tab::Search);
+    }
+
+    pub fn load_mix(self, id: &str, into: RwSignal<Loading<Songs>>) {
         #[derive(Serialize)]
         struct Open {
             id: String,
         }
-        let id = id.to_owned();
-        into.set(Loading::Waiting);
-        spawn_local(async move {
-            let songs = bridge::call("online_playlist", &Open { id }).await;
-            // The page may be closed by now.
-            let _ = into.try_set(songs.map_or_else(Loading::Failed, Loading::Done));
-        });
+        Self::fetch("online_mix", Open { id: id.to_owned() }, into);
+    }
+
+    pub fn load_genre(self, genre: Genre, into: RwSignal<Loading<Vec<Shelf>>>) {
+        #[derive(Serialize)]
+        struct Open {
+            genre: Genre,
+        }
+        Self::fetch("online_genre", Open { genre }, into);
     }
 
     // --- Pages ---
 
-    pub fn page(self) -> Page {
-        self.pages
-            .with(|pages| pages.last().cloned().unwrap_or(Page::Home))
-    }
-
-    /// The main page that the open page belongs to.
-    pub fn section(self) -> Page {
-        self.pages
-            .with(|pages| pages.first().cloned().unwrap_or(Page::Home))
-    }
-
-    /// Goes to a main page.
-    pub fn show_section(self, page: Page) {
-        self.pages.set(vec![page]);
+    /// Goes to a tab, as it was left. If it is open already, back to its main page.
+    pub fn show_tab(self, tab: Tab) {
         self.player_open.set(false);
+        self.sheet.set(None);
+        if self.tab.get_untracked() != tab {
+            self.tab.set(tab);
+        } else {
+            self.leave(|page| page.tab == tab);
+        }
     }
 
     /// Opens a page that has a way back. A double tap opens it once.
     pub fn open(self, page: Page) {
-        if self
-            .pages
-            .with_untracked(|pages| pages.last() != Some(&page))
-        {
-            self.pages.update(|pages| pages.push(page));
-        }
-    }
-
-    /// Goes from the player to speed and pitch. Going back opens the player again.
-    pub fn open_effects(self) {
-        self.open(Page::Effects { from_player: true });
+        self.sheet.set(None);
         self.player_open.set(false);
+        let tab = self.tab.get_untracked();
+        if self.top_page().is_some_and(|top| top.page == page) {
+            return;
+        }
+        let id = self.next_page.get_value();
+        self.next_page.set_value(id + 1);
+        self.pages.update(|pages| {
+            pages.push(OpenPage {
+                id,
+                tab,
+                page,
+                is_leaving: false,
+            });
+        });
     }
 
-    pub fn can_go_back(self) -> bool {
-        self.pages.with(|pages| pages.len() > 1)
+    fn top_page(self) -> Option<OpenPage> {
+        let tab = self.tab.get_untracked();
+        self.pages.with_untracked(|pages| {
+            let mut pages = pages.iter().rev();
+            pages
+                .find(|page| page.tab == tab && !page.is_leaving)
+                .cloned()
+        })
     }
 
     pub fn go_back(self) {
-        if self.pages.with_untracked(|pages| pages.len() < 2) {
-            return;
-        }
-        let left = self.pages.try_update(Vec::pop).flatten();
-        let has_song = self.current.with_untracked(Option::is_some);
-        if has_song && left == Some(Page::Effects { from_player: true }) {
-            self.player_open.set(true);
+        if let Some(top) = self.top_page() {
+            self.leave(move |page| page.id == top.id);
         }
     }
 
-    /// What people expect from a phone's Back button: from the player to the page behind it,
+    fn leave(self, which: impl Fn(&OpenPage) -> bool) {
+        let mut ids = Vec::new();
+        self.pages.maybe_update(|pages| {
+            for page in pages.iter_mut().filter(|page| which(page)) {
+                page.is_leaving = true;
+                ids.push(page.id);
+            }
+            !ids.is_empty()
+        });
+        if !ids.is_empty() {
+            let remove = move || {
+                self.pages
+                    .update(|pages| pages.retain(|p| !ids.contains(&p.id)))
+            };
+            set_timeout(remove, LEAVE_TIME);
+        }
+    }
+
+    /// What people expect from a phone's Back button: it closes what is in front, then goes
     /// from page to page, out of a search, to Home and then out of the app.
     fn go_back_or_leave(self) {
-        if self.player_open.get_untracked() {
+        if self.sheet.with_untracked(Option::is_some) {
+            self.sheet.set(None);
+        } else if self.player_open.get_untracked() {
             self.player_open.set(false);
-        } else if self.pages.with_untracked(|pages| pages.len() > 1) {
+        } else if self.top_page().is_some() {
             self.go_back();
+        } else if self.tab.get_untracked() == Tab::Search
+            && self.search.with_untracked(|text| !text.is_empty())
+        {
+            self.search.set(String::new());
+        } else if self.tab.get_untracked() != Tab::Home {
+            self.show_tab(Tab::Home);
         } else {
-            let section = untrack(|| self.section());
-            let search = match section {
-                Page::Home => Some(self.home_search),
-                Page::Songs => Some(self.songs_search),
-                _ => None,
-            };
-            if let Some(search) = search.filter(|text| !text.read_untracked().is_empty()) {
-                search.set(String::new());
-            } else if section != Page::Home {
-                self.show_section(Page::Home);
-            } else {
-                self.request("leave", NoArguments {}, |()| {});
-            }
+            self.request("leave", NoArguments {}, |()| {});
         }
+    }
+
+    pub fn tell(self, text: &str, is_error: bool) {
+        let text = text.to_owned();
+        self.show(Notice { text, is_error });
     }
 
     fn show(self, notice: Notice) {
@@ -667,13 +1041,4 @@ impl App {
             NOTICE_TIME,
         );
     }
-}
-
-/// Matches the width in `style.css` below which the layout is for phones.
-pub fn is_narrow() -> bool {
-    window()
-        .inner_width()
-        .ok()
-        .and_then(|width| width.as_f64())
-        .is_some_and(|width| width < 800.0)
 }

@@ -1,20 +1,27 @@
 //! YouTube Music, and the page that plays its songs.
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::State;
 use zofio_core::Track;
-use zofio_core::youtube::{OnlineHome, SearchKind};
+use zofio_core::youtube::{Genre, OnlineHome, SearchKind, Shelf};
 use zofio_online::{OnlineError, YouTubeMusic};
+
+/// Home stays the same for this long, unless the user wants something else.
+const FRESH_FOR: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub struct Online {
     music: Arc<YouTubeMusic>,
+    /// What Home showed last.
+    home_file: PathBuf,
     /// Address of the page with YouTube's player. `None` if it could not be served.
     pub player_page: Option<String>,
 }
 
 impl Online {
-    pub fn start() -> Self {
+    pub fn start(home_file: PathBuf) -> Self {
         #[cfg(desktop)]
         let player_page = crate::player_page::start()
             .inspect_err(|error| eprintln!("Online songs cannot be played: {error}"))
@@ -29,6 +36,7 @@ impl Online {
         });
         Self {
             music: Arc::default(),
+            home_file,
             player_page,
         }
     }
@@ -45,9 +53,26 @@ impl Online {
     }
 }
 
+/// What Home showed last, and whether that is still good enough.
+pub fn saved_home(online: &Online) -> (Option<OnlineHome>, bool) {
+    let home = std::fs::read(&online.home_file)
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok());
+    let age = std::fs::metadata(&online.home_file)
+        .and_then(|file| file.modified())
+        .ok()
+        .and_then(|time| time.elapsed().ok());
+    (home, age.is_some_and(|age| age < FRESH_FOR))
+}
+
 #[tauri::command]
 pub async fn online_home(online: State<'_, Online>) -> Result<OnlineHome, String> {
-    online.ask(YouTubeMusic::home).await
+    let home = online.ask(YouTubeMusic::home).await?;
+    // Without it the next start only takes a little longer.
+    if let Ok(text) = serde_json::to_vec(&home) {
+        let _ = std::fs::write(&online.home_file, text);
+    }
+    Ok(home)
 }
 
 #[tauri::command]
@@ -60,15 +85,17 @@ pub async fn online_search(
 }
 
 #[tauri::command]
-pub async fn online_playlist(online: State<'_, Online>, id: String) -> Result<Vec<Track>, String> {
-    online.ask(move |music| music.playlist(&id)).await
+pub async fn online_mix(online: State<'_, Online>, id: String) -> Result<Vec<Track>, String> {
+    online.ask(move |music| music.mix(&id)).await
+}
+
+#[tauri::command]
+pub async fn online_genre(online: State<'_, Online>, genre: Genre) -> Result<Vec<Shelf>, String> {
+    online.ask(move |music| music.genre(&genre)).await
 }
 
 /// Songs like this one.
 #[tauri::command]
-pub async fn online_similar(
-    online: State<'_, Online>,
-    video: String,
-) -> Result<Vec<Track>, String> {
-    online.ask(move |music| music.similar(&video)).await
+pub async fn online_similar(online: State<'_, Online>, track: Track) -> Result<Vec<Track>, String> {
+    online.ask(move |music| music.similar(&track)).await
 }

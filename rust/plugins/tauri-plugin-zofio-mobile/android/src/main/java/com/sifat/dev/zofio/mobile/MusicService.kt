@@ -22,7 +22,7 @@ class MusicService : Service() {
 
     /** The user swiped the app away. */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        MediaControls.current?.press(MediaControls.STOP)
+        MediaControls.current?.press(MediaControls.CLOSE)
         MediaControls.current?.close()
         stopSelf()
     }

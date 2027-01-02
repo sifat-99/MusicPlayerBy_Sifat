@@ -317,6 +317,7 @@ internal class MediaControls(
         const val NEXT = "next"
         const val PREVIOUS = "previous"
         const val STOP = "stop"
+        const val CLOSE = "close"
 
         /** What the service and the plugin share. */
         var current: MediaControls? = null

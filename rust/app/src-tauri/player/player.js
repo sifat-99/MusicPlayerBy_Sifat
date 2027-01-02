@@ -18,6 +18,8 @@ const PATIENCE = 8000;
 let player = null;
 /** The id of the video that should play. */
 let video = null;
+/** Where in it to begin, in seconds. */
+let beginning = 0;
 /** Between asking for a video and its first sound, YouTube reports states that mean nothing. */
 let isLoading = false;
 let isConnecting = false;
@@ -45,7 +47,17 @@ window.onYouTubeIframeAPIReady = () => {
   const made = new YT.Player('player', {
     width: '100%',
     height: '100%',
-    playerVars: { playsinline: 1, rel: 0, origin: location.origin, widget_referrer: APP_ID },
+    playerVars: {
+      playsinline: 1,
+      rel: 0,
+      // ZOFIO has its own buttons, so only the cover is left.
+      controls: 0,
+      disablekb: 1,
+      fs: 0,
+      iv_load_policy: 3,
+      origin: location.origin,
+      widget_referrer: APP_ID,
+    },
     events: {
       onReady: () => {
         player = made;
@@ -84,7 +96,7 @@ function wait() {
 }
 
 function start() {
-  player.loadVideoById(video);
+  player.loadVideoById({ videoId: video, startSeconds: beginning });
 }
 
 function report() {
@@ -94,6 +106,7 @@ function report() {
 const commands = {
   load(command) {
     video = command.video;
+    beginning = command.start;
     isLoading = true;
     clearTimeout(patience);
     patience = setTimeout(() => {

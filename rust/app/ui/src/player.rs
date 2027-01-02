@@ -1,274 +1,362 @@
-//! The small player at the bottom, and the full one.
+//! The small player at the bottom, and the large one.
+//!
+//! Both keep a slot for the cover, which [`crate::stage`] moves between them.
 
-use leptos::{html, prelude::*};
-use zofio_core::Track;
-use zofio_core::ipc::{PlayerCommand, QueueEntry};
+use leptos::prelude::*;
+use zofio_core::ipc::PlayerCommand;
+use zofio_core::{Repeat, Track};
 
-use crate::app::{App, use_app};
-use crate::icon::{Icon, IconButton};
-use crate::online::VideoSlot;
-use crate::parts::{FavoriteButton, Picture, Slider, SongRow, VirtualList, artist_name, clock};
+use crate::app::use_app;
+use crate::icon::{Glyph, Icon, IconButton};
+use crate::parts::{FavoriteButton, Picture, artist_name, clock};
+use crate::sheet::{Queue, Sheet, Spot};
+use crate::swipe::{Swipe, Way};
 
-fn current_track(app: App) -> Memo<Option<Track>> {
-    Memo::new(move |_| app.player.with(|now| now.track.clone()))
-}
+/// The wave is drawn this long, which is wider than any player.
+const WAVE_LENGTH: u32 = 2400;
+/// From crest to crest. Also in `style.css`.
+const WAVE_STEP: u32 = 48;
 
-fn play_icon(app: App) -> Signal<Icon> {
-    Signal::derive(move || {
-        if app.playing.get() {
-            Icon::Pause
-        } else {
-            Icon::Play
-        }
-    })
-}
-
-fn play_label(app: App) -> Signal<String> {
-    Signal::derive(move || if app.playing.get() { "Pause" } else { "Play" }.to_owned())
-}
-
+/// Title and artist. They come in anew for every song.
 #[component]
-pub fn MiniPlayer() -> impl IntoView {
+fn Names() -> impl IntoView {
     let app = use_app();
-    let track = current_track(app);
-    let progress = move || {
-        app.player.with(|now| {
-            let length = now.duration_ms.unwrap_or(0).max(1);
-            format!(
-                "{}%",
-                (now.position_ms as f64 / length as f64 * 100.0).min(100.0)
-            )
-        })
-    };
     move || {
-        track.get().map(|track| {
+        app.track.get().map(|track| {
             let artist = artist_name(&track);
-            let is_online = track.is_online();
             view! {
-                <section class="mini" class:online=is_online aria-label="Player">
-                    <div class="mini-progress" style:width=progress></div>
-                    {is_online.then(|| view! { <VideoSlot class="phone-only" /> })}
-                    <button
-                        class="mini-main"
-                        aria-label="Open player"
-                        on:click=move |_| app.player_open.set(true)
-                    >
-                        <Picture artwork=track.artwork />
-                        <span class="song-text">
-                            <span class="song-title" dir="auto">{track.title}</span>
-                            <span class="song-artist" dir="auto">{artist}</span>
-                        </span>
-                    </button>
-                    <IconButton
-                        class="mini-previous"
-                        icon=Icon::Previous
-                        label="Previous"
-                        on_press=move || app.control(PlayerCommand::Previous)
-                    />
-                    <IconButton
-                        class="accent"
-                        icon=play_icon(app)
-                        label=play_label(app)
-                        on_press=move || app.play_or_pause()
-                    />
-                    <IconButton
-                        icon=Icon::Next
-                        label="Next"
-                        on_press=move || app.control(PlayerCommand::Next)
-                    />
-                    <IconButton
-                        class="mini-close"
-                        icon=Icon::Close
-                        label="Stop and close"
-                        on_press=move || app.control(PlayerCommand::Stop)
-                    />
-                </section>
+                <span class="names">
+                    <span class="name" dir="auto">{track.title}</span>
+                    <span class="by" dir="auto">{artist}</span>
+                </span>
             }
         })
+    }
+}
+
+/// Becomes a triangle or two bars.
+#[component]
+fn PlayButton() -> impl IntoView {
+    let app = use_app();
+    let label = move || if app.playing.get() { "Pause" } else { "Play" };
+    view! {
+        <button
+            class="play"
+            class:playing=app.playing
+            aria-label=label
+            title=label
+            on:click=move |_| app.play_or_pause()
+        >
+            <span class="play-shape" aria-hidden="true">
+                <i></i>
+                <i></i>
+            </span>
+        </button>
+    }
+}
+
+/// How far the song is. The line waves while music plays and is calm while it does not.
+#[component]
+fn Wave() -> impl IntoView {
+    let app = use_app();
+    // Where the user is dragging to, so that playback does not pull it back.
+    let dragged = RwSignal::new(None::<f64>);
+    let length = Memo::new(move |_| app.player.with(|now| now.duration_ms.unwrap_or(0).max(1)));
+    let position = Memo::new(move |_| {
+        let now = app.player.with(|now| now.position_ms as f64);
+        dragged.get().unwrap_or(now)
+    });
+    let part = move || {
+        let part = (position.get() / length.get() as f64).clamp(0.0, 1.0);
+        format!("{:.3}%", part * 100.0)
+    };
+    let read = |text: String| text.parse::<f64>().unwrap_or_default();
+    let path = {
+        let half = WAVE_STEP / 2;
+        let bends = WAVE_LENGTH / half;
+        let more = (1..bends).map(|_| format!("t{half} 0"));
+        format!(
+            "M0 12q{} -14 {half} 0{}",
+            half / 2,
+            more.collect::<String>()
+        )
+    };
+    view! {
+        <div
+            class="wave"
+            class:moving=app.playing
+            class:dragged=move || dragged.get().is_some()
+            style=("--part", part)
+        >
+            <div class="wave-rest"></div>
+            <div class="wave-done">
+                <svg
+                    width=WAVE_LENGTH
+                    height="24"
+                    viewBox=format!("0 0 {WAVE_LENGTH} 24")
+                    aria-hidden="true"
+                >
+                    <path d=path />
+                </svg>
+            </div>
+            <div class="wave-dot"></div>
+            <input
+                type="range"
+                aria-label="Position"
+                aria-valuetext=move || clock(position.get() as u64)
+                min="0"
+                max=length
+                step="100"
+                prop:value=position
+                on:input:target=move |event| dragged.set(Some(read(event.target().value())))
+                on:change:target=move |event| {
+                    let to = read(event.target().value());
+                    app.player.update(|now| now.position_ms = to as u64);
+                    dragged.set(None);
+                    app.control(PlayerCommand::Seek(to as u64));
+                }
+            />
+        </div>
+        <div class="times">
+            <span>{move || clock(position.get() as u64)}</span>
+            <span>
+                {move || {
+                    let length = app.player.with(|now| now.duration_ms);
+                    length.map_or("--:--".to_owned(), clock)
+                }}
+            </span>
+        </div>
+    }
+}
+
+/// The small player. It grows when YouTube's player needs the room.
+#[component]
+pub fn Deck() -> impl IntoView {
+    let app = use_app();
+    let has_track = Memo::new(move |_| app.track.with(Option::is_some));
+    let swipe = Swipe::new();
+    let open = move || app.player_open.set(true);
+    view! {
+        <section
+            class="deck"
+            class:shown=has_track
+            class:big=app.online.is_loaded
+            inert=move || !has_track.get()
+            aria-label="Player"
+        >
+            <div class="slot" node_ref=app.stage.small></div>
+            <button
+                class="deck-names"
+                aria-label="Open player"
+                style:transform=move || {
+                    let (x, _) = swipe.by.get();
+                    (x != 0.0).then(|| format!("translateX({}px)", x * 0.4))
+                }
+                on:click=move |_| {
+                    if !swipe.was_swipe() {
+                        open();
+                    }
+                }
+                on:pointerdown=move |event| swipe.begin(&event)
+                on:pointermove=move |event| swipe.follow(&event)
+                on:pointerup=move |event| match swipe.end(&event) {
+                    Some(Way::Up) => open(),
+                    Some(Way::Left) => app.control(PlayerCommand::Next),
+                    Some(Way::Right) => app.control(PlayerCommand::Previous),
+                    _ => {}
+                }
+                on:pointercancel=move |_| swipe.cancel()
+            >
+                <Names />
+            </button>
+            <div class="deck-wave">
+                <Wave />
+            </div>
+            <div class="deck-buttons">
+                <IconButton
+                    class="previous"
+                    icon=Icon::Previous
+                    label="Previous"
+                    on_press=move || app.control(PlayerCommand::Previous)
+                />
+                <PlayButton />
+                <IconButton
+                    class="next"
+                    icon=Icon::Next
+                    label="Next"
+                    on_press=move || app.control(PlayerCommand::Next)
+                />
+            </div>
+            <div class="deck-more">
+                <FavoriteButton track=app.track />
+                <IconButton
+                    icon=Icon::Queue
+                    label="Up next"
+                    on_press=move || app.sheet.set(Some(Sheet::Queue))
+                />
+                <IconButton icon=Icon::Down class="enlarge" label="Open player" on_press=open />
+            </div>
+        </section>
     }
 }
 
 #[component]
 pub fn PlayerScreen() -> impl IntoView {
     let app = use_app();
-    let track = current_track(app);
-    // Online the list fills itself, so it is worth seeing.
-    let queue_open = RwSignal::new(app.online.is_active.get_untracked());
-    let screen = NodeRef::<html::Div>::new();
-    Effect::new(move || {
-        if let Some(screen) = screen.get() {
-            // Keyboard and screen reader users continue here.
-            let _ = screen.focus();
-        }
-    });
+    let is_open = app.player_open;
+    let swipe = Swipe::new();
+    let pulled = Memo::new(move |_| swipe.by.get().1.max(0.0));
+    Effect::new(move || app.stage.pulled.set(pulled.get()));
+    let sideways = move || {
+        let (x, _) = swipe.by.get();
+        (x != 0.0).then(|| format!("translateX({}px)", x * 0.4))
+    };
     let shuffled = Memo::new(move |_| app.player.with(|now| now.shuffle));
-    let is_online = app.online.is_active;
+    let repeat = Memo::new(move |_| app.player.with(|now| now.repeat));
     let place = move || {
         app.player
-            .with(|now| format!("{} / {}", now.place + 1, now.queue_length))
+            .with(|now| format!("{} of {}", now.place + 1, now.queue_length))
+    };
+    let menu = move || {
+        if let Some(song) = app.track.get_untracked() {
+            let spot = Spot::Player;
+            app.sheet.set(Some(Sheet::Song { song, spot }));
+        }
     };
     view! {
         <div
             class="player"
-            class:online=is_online
-            class:with-queue=queue_open
+            class:open=is_open
+            class:pulled=move || { pulled.get() > 0.0 }
+            style:transform=move || {
+                let pulled = pulled.get();
+                (pulled > 0.0).then(|| format!("translateY({pulled}px)"))
+            }
+            inert=move || !is_open.get()
             role="dialog"
-            aria-modal="true"
             aria-label="Player"
-            tabindex="-1"
-            node_ref=screen
         >
-            <header class="player-top">
-                <IconButton
-                    icon=Icon::Down
-                    label="Close player"
-                    on_press=move || app.player_open.set(false)
-                />
-                <span class="player-place">{place}</span>
-                // YouTube's player has a menu of its own for the speed.
-                <Show when=move || !is_online.get()>
-                    <IconButton
-                        icon=Icon::Effects
-                        label="Speed and pitch"
-                        on_press=move || app.open_effects()
-                    />
-                </Show>
-                <IconButton
-                    icon=Icon::Queue
-                    label="Up next"
-                    active=queue_open
-                    on_press=move || queue_open.update(|open| *open = !*open)
-                />
-            </header>
-            <div class="player-body">
-                <div class="player-main">
-                    {move || {
-                        track.get().map(|track| {
-                            let artist = artist_name(&track);
-                            view! {
-                                {if track.is_online() {
-                                    view! { <VideoSlot /> }.into_any()
-                                } else {
-                                    view! {
-                                        <div class="cover" class:glowing=app.playing>
-                                            <Picture artwork=track.artwork />
-                                        </div>
-                                    }
-                                        .into_any()
-                                }}
-                                <div class="player-text">
-                                    <h2 dir="auto">{track.title}</h2>
-                                    <p dir="auto">{artist}</p>
-                                </div>
-                            }
-                        })
-                    }}
-                    <div class="controls">
-                        <Progress />
-                        <div class="buttons">
-                            <IconButton
-                                class="toggle"
-                                icon=Icon::Shuffle
-                                label="Shuffle"
-                                active=shuffled
-                                on_press=move || {
-                                    app.control(PlayerCommand::Shuffle(!shuffled.get_untracked()));
-                                }
-                            />
-                            <IconButton
-                                class="big"
-                                icon=Icon::Previous
-                                label="Previous"
-                                on_press=move || app.control(PlayerCommand::Previous)
-                            />
-                            <IconButton
-                                class="play"
-                                icon=play_icon(app)
-                                label=play_label(app)
-                                on_press=move || app.play_or_pause()
-                            />
-                            <IconButton
-                                class="big"
-                                icon=Icon::Next
-                                label="Next"
-                                on_press=move || app.control(PlayerCommand::Next)
-                            />
-                            <FavoriteButton
-                                app
-                                is_favorite=Signal::derive(move || {
-                                    app.current.get().is_some_and(|key| app.is_favorite(&key))
-                                })
-                                on_press=move || {
-                                    if let Some(track) = track.get_untracked() {
-                                        app.toggle_favorite(track);
-                                    }
-                                }
-                            />
-                        </div>
+            <div class="player-main">
+                <div
+                    class="player-grab"
+                    on:pointerdown=move |event| swipe.begin(&event)
+                    on:pointermove=move |event| swipe.follow(&event)
+                    on:pointerup=move |event| match swipe.end(&event) {
+                        Some(Way::Down) => is_open.set(false),
+                        Some(Way::Up) if !app.is_wide.get_untracked() => {
+                            app.sheet.set(Some(Sheet::Queue));
+                        }
+                        Some(Way::Left) => app.control(PlayerCommand::Next),
+                        Some(Way::Right) => app.control(PlayerCommand::Previous),
+                        _ => {}
+                    }
+                    on:pointercancel=move |_| swipe.cancel()
+                >
+                    <header>
+                        <IconButton
+                            icon=Icon::Down
+                            label="Close player"
+                            on_press=move || is_open.set(false)
+                        />
+                        <span>{place}</span>
+                        <IconButton icon=Icon::More label="More" on_press=menu />
+                    </header>
+                    <div class="slot" node_ref=app.stage.large></div>
+                    <div class="player-names" style:transform=sideways>
+                        <Names />
+                        <FavoriteButton track=app.track />
                     </div>
                 </div>
-                <Show when=move || queue_open.get()>
-                    <Queue />
-                </Show>
+                <Wave />
+                <div class="player-buttons">
+                    <IconButton
+                        class="toggle"
+                        icon=Icon::Shuffle
+                        label="Shuffle"
+                        active=shuffled
+                        on_press=move || {
+                            app.control(PlayerCommand::Shuffle(!shuffled.get_untracked()));
+                        }
+                    />
+                    <IconButton
+                        class="large"
+                        icon=Icon::Previous
+                        label="Previous"
+                        on_press=move || app.control(PlayerCommand::Previous)
+                    />
+                    <PlayButton />
+                    <IconButton
+                        class="large"
+                        icon=Icon::Next
+                        label="Next"
+                        on_press=move || app.control(PlayerCommand::Next)
+                    />
+                    <IconButton
+                        class="toggle"
+                        icon=Signal::derive(move || {
+                            if repeat.get() == Repeat::One { Icon::RepeatOne } else { Icon::Repeat }
+                        })
+                        label=Signal::derive(move || {
+                            match repeat.get() {
+                                Repeat::Off => "Repeat all",
+                                Repeat::All => "Repeat this song",
+                                Repeat::One => "Do not repeat",
+                            }
+                                .to_owned()
+                        })
+                        active=Signal::derive(move || repeat.get() != Repeat::Off)
+                        on_press=move || {
+                            let next = match repeat.get_untracked() {
+                                Repeat::Off => Repeat::All,
+                                Repeat::All => Repeat::One,
+                                Repeat::One => Repeat::Off,
+                            };
+                            app.control(PlayerCommand::Repeat(next));
+                        }
+                    />
+                </div>
+                <UpNext />
             </div>
+            <Show when=move || app.is_wide.get() && is_open.get()>
+                <Queue />
+            </Show>
         </div>
     }
 }
 
+/// The song after this one. Opens the queue.
 #[component]
-fn Progress() -> impl IntoView {
+fn UpNext() -> impl IntoView {
     let app = use_app();
-    // Where the user is dragging to, so that playback does not pull the slider back.
-    let dragged = RwSignal::new(None::<f64>);
-    let length = Memo::new(move |_| app.player.with(|now| now.duration_ms));
-    let position = Signal::derive(move || {
-        dragged
-            .get()
-            .unwrap_or_else(|| app.player.with(|now| now.position_ms as f64))
+    let next = Memo::new(move |_| -> Option<Track> {
+        let (place, repeat) = app.player.with(|now| (now.place, now.repeat));
+        app.queue.with(|queue| {
+            let next = match repeat {
+                Repeat::One => queue.get(place),
+                Repeat::All => queue.get(place + 1).or(queue.first()),
+                Repeat::Off => queue.get(place + 1),
+            };
+            next.map(|entry| entry.track.clone())
+        })
     });
-    let time = Signal::derive(move || clock(position.get() as u64));
     view! {
-        <div class="progress">
-            <Slider
-                label="Position"
-                value=position
-                min=0.0
-                max=Signal::derive(move || length.get().unwrap_or(0).max(1) as f64)
-                step=100.0
-                description=time
-                on_move=move |to| dragged.set(Some(to))
-                on_set=move |to| {
-                    app.player.update(|now| now.position_ms = to as u64);
-                    dragged.set(None);
-                    app.control(PlayerCommand::Seek(to as u64));
+        <button class="up-next" on:click=move |_| app.sheet.set(Some(Sheet::Queue))>
+            {move || {
+                let (title, artwork) = next
+                    .get()
+                    .map_or(
+                        ("Nothing after this".to_owned(), None),
+                        |track| (track.title, track.artwork),
+                    );
+                view! {
+                    <Picture artwork size=120 />
+                    <span class="song-text">
+                        <span class="song-artist">"Up next"</span>
+                        <span class="song-title" dir="auto">{title}</span>
+                    </span>
                 }
-            />
-            <div class="times">
-                <span>{time}</span>
-                <span>{move || length.get().map_or("--:--".to_owned(), clock)}</span>
-            </div>
-        </div>
-    }
-}
-
-#[component]
-fn Queue() -> impl IntoView {
-    let app = use_app();
-    let place = Memo::new(move |_| app.player.with(|now| now.place));
-    let row = move |index: usize, entry: QueueEntry| {
-        let on_choose = move || app.control(PlayerCommand::JumpTo(entry.index));
-        view! { <SongRow app song=entry.track is_current=move || place.get() == index on_choose /> }
-            .into_any()
-    };
-    view! {
-        <section class="queue" aria-label="Up next">
-            <h2>"Up next"</h2>
-            <VirtualList
-                items=app.queue
-                key=|entry: &QueueEntry| format!("{} {}", entry.index, entry.track.key())
-                row
-                first=place.get_untracked().saturating_sub(1)
-            />
-        </section>
+            }}
+            <Glyph icon=Icon::Queue />
+        </button>
     }
 }

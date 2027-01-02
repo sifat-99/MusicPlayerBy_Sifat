@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 pub use zofio_core::ipc::PlayerStatus as Status;
 use zofio_core::ipc::QueueEntry;
-use zofio_core::{Queue, Track};
+use zofio_core::{Queue, Repeat, Session, Track, TrackKey};
 
 use crate::output::{self, Feed, OutputDevice, Sink};
 use crate::{CHANNELS, OpenError, Renderer, TrackReader};
@@ -33,6 +33,7 @@ pub struct Snapshot {
     pub position: Duration,
     pub duration: Option<Duration>,
     pub shuffle: bool,
+    pub repeat: Repeat,
     pub speed: f64,
     pub pitch: f64,
     pub volume: f32,
@@ -56,6 +57,9 @@ pub enum Event {
 
 enum Command {
     Play(Vec<Track>, usize),
+    Restore(Box<Session>),
+    Enqueue(Vec<Track>, bool),
+    Remove(usize),
     Resume,
     Pause,
     Next,
@@ -63,6 +67,7 @@ enum Command {
     JumpTo(usize),
     Seek(Duration),
     Shuffle(bool),
+    Repeat(Repeat),
     Effects(Option<f64>, Option<f64>),
     Volume(f32),
     Stop,
@@ -75,7 +80,7 @@ type OpenOutput = Box<dyn FnMut(Feed) -> Result<Box<dyn OutputDevice>, String> +
 pub struct Player {
     commands: Sender<Command>,
     snapshot: Arc<Mutex<Snapshot>>,
-    queue: Arc<Mutex<Vec<QueueEntry>>>,
+    queue: Arc<Mutex<Queue>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -95,13 +100,14 @@ impl Player {
             position: Duration::ZERO,
             duration: None,
             shuffle: false,
+            repeat: Repeat::Off,
             speed: 1.0,
             pitch: 1.0,
             volume: 1.0,
             queue_revision: 0,
             place: 0,
         }));
-        let queue = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Mutex::new(Queue::default()));
         let shared = (Arc::clone(&snapshot), Arc::clone(&queue));
         // The engine is made on its own thread because sound devices may not change threads.
         let thread = std::thread::spawn(move || {
@@ -122,11 +128,48 @@ impl Player {
 
     /// The queue in the order it plays.
     pub fn queue(&self) -> Vec<QueueEntry> {
-        lock(&self.queue).clone()
+        lock(&self.queue)
+            .play_order()
+            .map(|(index, track)| QueueEntry {
+                index,
+                track: track.clone(),
+            })
+            .collect()
     }
 
     pub fn queue_length(&self) -> usize {
-        lock(&self.queue).len()
+        lock(&self.queue).tracks().len()
+    }
+
+    /// Everything that [`Self::restore`] needs. `None` while nothing is loaded.
+    pub fn session(&self) -> Option<Session> {
+        let now = self.snapshot();
+        now.track?;
+        let mut queue = lock(&self.queue).clone();
+        queue.set_place(now.place);
+        Some(Session {
+            queue,
+            position_ms: now.position.as_millis() as u64,
+            duration_ms: now.duration.map(|duration| duration.as_millis() as u64),
+            speed: now.speed,
+            pitch: now.pitch,
+        })
+    }
+
+    /// Loads what [`Self::session`] returned, paused. The sound device stays closed until
+    /// playback goes on.
+    pub fn restore(&self, session: Session) {
+        self.send(Command::Restore(Box::new(session)));
+    }
+
+    /// Adds tracks after the current one, or at the end. Plays them if nothing is loaded.
+    pub fn enqueue(&self, tracks: Vec<Track>, is_next: bool) {
+        self.send(Command::Enqueue(tracks, is_next));
+    }
+
+    /// Takes the track at `index` out of the queue, unless it is the current one.
+    pub fn remove(&self, index: usize) {
+        self.send(Command::Remove(index));
     }
 
     /// Replaces the queue and plays `tracks[start]`. Does nothing if that does not exist.
@@ -161,6 +204,10 @@ impl Player {
 
     pub fn set_shuffle(&self, shuffle: bool) {
         self.send(Command::Shuffle(shuffle));
+    }
+
+    pub fn set_repeat(&self, repeat: Repeat) {
+        self.send(Command::Repeat(repeat));
     }
 
     /// 1.0 is normal. Limited to 0.5 to 2.0.
@@ -237,7 +284,7 @@ struct Engine {
     block: Vec<f32>,
     events: Sender<Event>,
     snapshot: Arc<Mutex<Snapshot>>,
-    shared_queue: Arc<Mutex<Vec<QueueEntry>>>,
+    shared_queue: Arc<Mutex<Queue>>,
     queue_revision: u64,
 }
 
@@ -251,7 +298,7 @@ impl Engine {
     fn new(
         open_output: OpenOutput,
         events: Sender<Event>,
-        (snapshot, shared_queue): (Arc<Mutex<Snapshot>>, Arc<Mutex<Vec<QueueEntry>>>),
+        (snapshot, shared_queue): (Arc<Mutex<Snapshot>>, Arc<Mutex<Queue>>),
     ) -> Self {
         Self {
             queue: Queue::default(),
@@ -307,6 +354,30 @@ impl Engine {
                     self.load(0.0);
                 }
             }
+            Command::Restore(session) => {
+                self.stop();
+                self.queue = session.queue;
+                self.share_queue();
+                self.speed = limit(Some(session.speed), self.speed);
+                self.pitch = limit(Some(session.pitch), self.pitch);
+                if self.queue.current().is_some() {
+                    self.status = Status::Paused;
+                    self.duration = session.duration_ms.map(Duration::from_millis);
+                    self.set_base(Duration::from_millis(session.position_ms).as_secs_f64());
+                }
+            }
+            Command::Enqueue(tracks, _) if self.status == Status::Stopped => {
+                self.handle(Command::Play(tracks, 0));
+            }
+            Command::Enqueue(tracks, true) => {
+                self.change_queue(|queue| queue.insert_next(tracks));
+            }
+            Command::Enqueue(tracks, false) => {
+                self.change_queue(|queue| queue.append(tracks, random_seed()));
+            }
+            Command::Remove(index) => self.change_queue(|queue| {
+                queue.remove(index);
+            }),
             Command::Resume if self.status == Status::Paused => {
                 self.status = Status::Playing;
                 if self.output.is_none() {
@@ -341,19 +412,12 @@ impl Engine {
                 }
             }
             Command::Shuffle(shuffle) => {
-                self.queue.set_shuffle(shuffle, random_seed());
-                self.share_queue();
-                // The next track may already be in the buffer, and may now be a different one.
-                if !self.prepared.is_empty() || (self.renderer.is_none() && self.output.is_some()) {
-                    self.load(self.position());
-                }
+                self.change_queue(|queue| queue.set_shuffle(shuffle, random_seed()));
+            }
+            Command::Repeat(repeat) => {
+                self.change_queue(|queue| queue.set_repeat(repeat));
             }
             Command::Effects(speed, pitch) => {
-                let limit = |value: Option<f64>, current: f64| {
-                    value
-                        .filter(|value| value.is_finite())
-                        .map_or(current, |value| value.clamp(MIN_EFFECT, MAX_EFFECT))
-                };
                 self.speed = limit(speed, self.speed);
                 self.pitch = limit(pitch, self.pitch);
                 let applied = self
@@ -376,6 +440,23 @@ impl Engine {
         }
     }
 
+    /// Changes what comes after the current track. The next tracks may already be in the
+    /// buffer, which must then be filled again.
+    fn change_queue(&mut self, change: impl FnOnce(&mut Queue)) {
+        let ready = self.prepared.len();
+        let coming = |queue: &Queue| -> Vec<TrackKey> {
+            queue.upcoming().take(ready).map(Track::key).collect()
+        };
+        let before = coming(&self.queue);
+        change(&mut self.queue);
+        self.share_queue();
+        let has_ended = self.renderer.is_none() && self.output.is_some();
+        let has_more = self.queue.upcoming().nth(ready).is_some();
+        if coming(&self.queue) != before || (has_ended && has_more) {
+            self.load(self.position());
+        }
+    }
+
     fn stop(&mut self) {
         self.queue.clear();
         self.share_queue();
@@ -389,11 +470,7 @@ impl Engine {
     }
 
     fn share_queue(&mut self) {
-        let entries = self.queue.play_order().map(|(index, track)| QueueEntry {
-            index,
-            track: track.clone(),
-        });
-        *lock(&self.shared_queue) = entries.collect();
+        *lock(&self.shared_queue) = self.queue.clone();
         self.queue_revision += 1;
     }
 
@@ -414,7 +491,10 @@ impl Engine {
             return;
         }
         let (mut direction, mut secs) = (direction, secs);
-        while let Some(track) = self.queue.current().cloned() {
+        // A queue that repeats has no end, even if nothing in it can be played.
+        let mut attempts = 2 * self.queue.tracks().len();
+        while let Some(track) = self.queue.current().cloned().filter(|_| attempts > 0) {
+            attempts -= 1;
             let opened = open_track(&track).and_then(|mut reader| {
                 self.duration = duration_of(&track, &reader);
                 if let Some(duration) = self.duration {
@@ -542,7 +622,7 @@ impl Engine {
                 .front_mut()
                 .map_or(0, |mark| std::mem::take(&mut mark.steps));
             for _ in 0..steps {
-                self.queue.advance();
+                self.queue.follow();
                 self.duration = self.prepared.pop_front().flatten();
             }
         }
@@ -624,6 +704,7 @@ impl Engine {
             position: Duration::from_secs_f64(self.position().max(0.0)),
             duration: self.duration,
             shuffle: self.queue.is_shuffled(),
+            repeat: self.queue.repeat(),
             speed: self.speed,
             pitch: self.pitch,
             volume: self.volume,
@@ -653,6 +734,13 @@ fn open_track(track: &Track) -> Result<TrackReader, OpenError> {
         OpenError::Unsupported("online songs are not supported by this player".to_owned())
     })?;
     TrackReader::open(path)
+}
+
+/// A speed or pitch that the player can do. `current` stays if `value` makes no sense.
+fn limit(value: Option<f64>, current: f64) -> f64 {
+    value
+        .filter(|value| value.is_finite())
+        .map_or(current, |value| value.clamp(MIN_EFFECT, MAX_EFFECT))
 }
 
 fn duration_of(track: &Track, reader: &TrackReader) -> Option<Duration> {

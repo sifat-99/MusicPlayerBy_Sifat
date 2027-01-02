@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, params};
 use thiserror::Error;
-use zofio_core::{Favorites, Settings, Track, TrackKey};
+use zofio_core::{Favorites, Playlist, Queue, Session, Settings, Track, TrackKey};
 
 /// One entry per schema version. Only ever append: released entries must not change.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE settings (
         name  TEXT PRIMARY KEY,
         value TEXT NOT NULL              -- JSON
@@ -23,7 +24,33 @@ const MIGRATIONS: &[&str] = &["
         track    TEXT NOT NULL,          -- JSON
         position INTEGER NOT NULL
     ) STRICT;
-"];
+",
+    "
+    CREATE TABLE session (               -- what was playing; one row, or none
+        id          INTEGER PRIMARY KEY CHECK (id = 1),
+        queue       TEXT NOT NULL,       -- JSON
+        place       INTEGER NOT NULL,
+        position_ms INTEGER NOT NULL,
+        duration_ms INTEGER,
+        speed       REAL NOT NULL,
+        pitch       REAL NOT NULL
+    ) STRICT;
+    CREATE TABLE history (
+        key       TEXT PRIMARY KEY,
+        track     TEXT NOT NULL,         -- JSON
+        plays     INTEGER NOT NULL,
+        last_play INTEGER NOT NULL       -- counts up with every play
+    ) STRICT;
+    CREATE TABLE playlists (
+        id     INTEGER PRIMARY KEY AUTOINCREMENT,
+        name   TEXT NOT NULL,
+        tracks TEXT NOT NULL             -- JSON
+    ) STRICT;
+",
+];
+
+/// Songs that were not played for the longest time are forgotten beyond this number.
+const MAX_HISTORY: i64 = 500;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -59,6 +86,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let connection = Connection::open(path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        // Playback is saved often. This way that needs no waiting for the disk, and only a
+        // power cut could lose the last few changes.
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
         Self::prepare(connection)
     }
 
@@ -135,6 +165,137 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// What was playing when this was last saved. A damaged queue is as good as none.
+    pub fn session(&self) -> Result<Option<Session>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT queue, place, position_ms, duration_ms, speed, pitch FROM session")?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let Ok(mut queue) = serde_json::from_str::<Queue>(&row.get::<_, String>(0)?) else {
+            return Ok(None);
+        };
+        queue.set_place(row.get::<_, i64>(1)? as usize);
+        Ok(Some(Session {
+            queue,
+            position_ms: row.get::<_, i64>(2)? as u64,
+            duration_ms: row.get::<_, Option<i64>>(3)?.map(|length| length as u64),
+            speed: row.get(4)?,
+            pitch: row.get(5)?,
+        }))
+    }
+
+    pub fn save_session(&mut self, session: Option<&Session>) -> Result<(), StoreError> {
+        self.write(|transaction| {
+            transaction.execute("DELETE FROM session", [])?;
+            let Some(session) = session else {
+                return Ok(());
+            };
+            transaction.execute(
+                "INSERT INTO session (id, queue, place, position_ms, duration_ms, speed, pitch)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    serde_json::to_string(&session.queue)?,
+                    session.queue.place() as i64,
+                    session.position_ms as i64,
+                    session.duration_ms.map(|length| length as i64),
+                    session.speed,
+                    session.pitch
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Saves only how far playback has come, which is much less work.
+    pub fn save_progress(&mut self, place: usize, position_ms: u64) -> Result<(), StoreError> {
+        self.connection.execute(
+            "UPDATE session SET place = ?1, position_ms = ?2",
+            params![place as i64, position_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Remembers that a song was played.
+    pub fn add_to_history(&mut self, track: &Track) -> Result<(), StoreError> {
+        self.write(|transaction| {
+            transaction.execute(
+                "INSERT INTO history (key, track, plays, last_play)
+                 VALUES (?1, ?2, 1, (SELECT coalesce(max(last_play), 0) + 1 FROM history))
+                 ON CONFLICT (key) DO UPDATE SET
+                     track = excluded.track,
+                     plays = plays + 1,
+                     last_play = excluded.last_play",
+                params![track.key().as_str(), serde_json::to_string(track)?],
+            )?;
+            transaction.execute(
+                "DELETE FROM history WHERE key NOT IN
+                     (SELECT key FROM history ORDER BY last_play DESC LIMIT ?1)",
+                [MAX_HISTORY],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The songs played last, newest first.
+    pub fn recent(&self, count: usize) -> Result<Vec<Track>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT track FROM history ORDER BY last_play DESC LIMIT ?1")?;
+        let mut rows = statement.query([i64::try_from(count).unwrap_or(i64::MAX)])?;
+        let mut tracks = Vec::new();
+        while let Some(row) = rows.next()? {
+            tracks.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+        }
+        Ok(tracks)
+    }
+
+    /// The user's playlists, oldest first.
+    pub fn playlists(&self) -> Result<Vec<Playlist>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT id, name, tracks FROM playlists ORDER BY id")?;
+        let mut rows = statement.query([])?;
+        let mut playlists = Vec::new();
+        while let Some(row) = rows.next()? {
+            playlists.push(Playlist {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                tracks: serde_json::from_str(&row.get::<_, String>(2)?)?,
+            });
+        }
+        Ok(playlists)
+    }
+
+    pub fn add_playlist(&mut self, name: &str, tracks: &[Track]) -> Result<(), StoreError> {
+        self.connection.execute(
+            "INSERT INTO playlists (name, tracks) VALUES (?1, ?2)",
+            params![name, serde_json::to_string(tracks)?],
+        )?;
+        Ok(())
+    }
+
+    /// Changes nothing if the playlist no longer exists.
+    pub fn save_playlist(&mut self, playlist: &Playlist) -> Result<(), StoreError> {
+        self.connection.execute(
+            "UPDATE playlists SET name = ?2, tracks = ?3 WHERE id = ?1",
+            params![
+                playlist.id,
+                playlist.name,
+                serde_json::to_string(&playlist.tracks)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&mut self, id: i64) -> Result<(), StoreError> {
+        self.connection
+            .execute("DELETE FROM playlists WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn tracks(&self) -> Result<Vec<Track>, StoreError> {

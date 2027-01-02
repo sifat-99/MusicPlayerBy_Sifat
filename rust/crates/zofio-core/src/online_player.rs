@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::ipc::{PlayerCommand, PlayerState, PlayerStatus, QueueEntry};
 use crate::youtube::{FrameCommand, FrameEvent, FrameMessage};
-use crate::{Queue, Source, Track};
+use crate::{Queue, Session, Source, Track};
 
 /// "Previous" starts the song again when it has played for longer than this, as offline.
 const RESTART_AFTER_MS: u64 = 3000;
@@ -39,6 +39,43 @@ impl OnlinePlayer {
         self.load()
     }
 
+    /// Goes back to where the app was closed, without playing.
+    pub fn restore(&mut self, session: Session) {
+        self.queue = session.queue;
+        self.revision += 1;
+        self.reset(PlayerStatus::Paused);
+        self.position_ms = session.position_ms;
+        self.duration_ms = session.duration_ms.or(self.duration_ms);
+        self.is_unloaded = true;
+    }
+
+    /// What [`Self::restore`] needs later. `None` while nothing plays.
+    pub fn session(&self) -> Option<Session> {
+        self.queue.current()?;
+        Some(Session {
+            queue: self.queue.clone(),
+            position_ms: self.position_ms,
+            duration_ms: self.duration_ms,
+            speed: 1.0,
+            pitch: 1.0,
+        })
+    }
+
+    /// Adds online tracks after the current one, or at the end.
+    pub fn enqueue(&mut self, tracks: Vec<Track>, is_next: bool, seed: u64) {
+        if is_next {
+            self.queue.insert_next(tracks);
+        } else {
+            self.queue.append(tracks, seed);
+        }
+        self.revision += 1;
+    }
+
+    /// Whether YouTube's player has the current song, and must therefore be seen.
+    pub fn is_loaded(&self) -> bool {
+        self.queue.current().is_some() && !self.is_unloaded
+    }
+
     pub fn control(&mut self, command: PlayerCommand, seed: u64) -> Option<FrameCommand> {
         self.queue.current()?;
         match command {
@@ -46,7 +83,7 @@ impl OnlinePlayer {
                 self.status = PlayerStatus::Paused;
                 Some(FrameCommand::Pause)
             }
-            PlayerCommand::Resume if self.is_unloaded => self.load(),
+            PlayerCommand::Resume if self.is_unloaded => self.load_at(self.position_ms),
             PlayerCommand::Resume => {
                 self.status = PlayerStatus::Playing;
                 Some(FrameCommand::Play)
@@ -71,6 +108,16 @@ impl OnlinePlayer {
                 self.revision += 1;
                 None
             }
+            PlayerCommand::Repeat(repeat) => {
+                self.queue.set_repeat(repeat);
+                None
+            }
+            PlayerCommand::Remove(index) => {
+                if self.queue.remove(index) {
+                    self.revision += 1;
+                }
+                None
+            }
             PlayerCommand::Stop => {
                 self.queue.clear();
                 self.revision += 1;
@@ -89,8 +136,9 @@ impl OnlinePlayer {
         // The previous song may still report something after the next one was chosen.
         let is_late = message.video.is_some_and(|video| video != current);
         match message.event {
+            FrameEvent::Ready if self.is_unloaded => Reaction::default(),
             FrameEvent::Ready => Reaction {
-                command: self.load(),
+                command: self.load_at(self.position_ms),
                 notice: None,
             },
             _ if is_late => Reaction::default(),
@@ -119,7 +167,7 @@ impl OnlinePlayer {
                 Reaction::default()
             }
             FrameEvent::Ended => {
-                if self.queue.advance().is_some() {
+                if self.queue.follow().is_some() {
                     return Reaction {
                         command: self.load(),
                         notice: None,
@@ -164,6 +212,7 @@ impl OnlinePlayer {
             position_ms: self.position_ms,
             duration_ms: self.duration_ms,
             shuffle: self.queue.is_shuffled(),
+            repeat: self.queue.repeat(),
             queue_revision: self.revision,
             place: self.queue.place(),
             queue_length: self.queue.tracks().len(),
@@ -190,13 +239,22 @@ impl OnlinePlayer {
     }
 
     fn load(&mut self) -> Option<FrameCommand> {
+        self.load_at(0)
+    }
+
+    fn load_at(&mut self, position_ms: u64) -> Option<FrameCommand> {
         let video = self.video()?.to_owned();
         self.reset(PlayerStatus::Playing);
-        Some(FrameCommand::Load { video })
+        self.position_ms = position_ms;
+        let start = position_ms as f64 / 1000.0;
+        Some(FrameCommand::Load { video, start })
     }
 
     fn seek(&mut self, millis: u64) -> Option<FrameCommand> {
         self.position_ms = millis.min(self.duration_ms.unwrap_or(u64::MAX));
+        if self.is_unloaded {
+            return None;
+        }
         Some(FrameCommand::Seek {
             seconds: self.position_ms as f64 / 1000.0,
         })
@@ -209,8 +267,9 @@ impl OnlinePlayer {
         self.is_unloaded = false;
     }
 
+    /// Keeps the position, so that "Play" goes on from there.
     fn give_up(&mut self, text: String) -> Reaction {
-        self.reset(PlayerStatus::Paused);
+        self.status = PlayerStatus::Paused;
         self.is_unloaded = true;
         self.failures = 0;
         Reaction {
@@ -254,6 +313,8 @@ fn millis(seconds: f64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use crate::Repeat;
+
     use super::*;
 
     fn song(id: &str) -> Track {
@@ -262,7 +323,12 @@ mod tests {
     }
 
     fn load(id: &str) -> Option<FrameCommand> {
-        Some(FrameCommand::Load { video: id.into() })
+        load_from(id, 0.0)
+    }
+
+    fn load_from(id: &str, start: f64) -> Option<FrameCommand> {
+        let video = id.into();
+        Some(FrameCommand::Load { video, start })
     }
 
     fn playing(ids: &[&str], start: usize) -> OnlinePlayer {
@@ -340,10 +406,63 @@ mod tests {
     #[test]
     fn without_internet_play_tries_again() {
         let mut player = playing(&["a"], 0);
+        let (position, duration) = (42.0, 200.0);
+        hear(&mut player, "a", FrameEvent::Time { position, duration });
         let lost = hear(&mut player, "a", FrameEvent::Unreachable);
         assert!(lost.notice.expect("a reason").1);
         assert_eq!(player.state().status, PlayerStatus::Paused);
-        assert_eq!(player.control(PlayerCommand::Resume, 1), load("a"));
+        let again = player.control(PlayerCommand::Resume, 1);
+        assert_eq!(again, load_from("a", 42.0));
+    }
+
+    #[test]
+    fn a_closed_app_goes_on_where_it_was_but_only_when_asked() {
+        let mut before = playing(&["a", "b", "c"], 1);
+        let (position, duration) = (61.5, 200.0);
+        hear(&mut before, "b", FrameEvent::Time { position, duration });
+        before.control(PlayerCommand::Repeat(Repeat::All), 1);
+        let saved = serde_json::to_string(&before.session()).expect("written");
+
+        let mut player = OnlinePlayer::default();
+        assert_eq!(player.session(), None);
+        let session: Option<Session> = serde_json::from_str(&saved).expect("read");
+        player.restore(session.expect("something played"));
+        let (video, event) = (None, FrameEvent::Ready);
+        let ready = player.hear(FrameMessage { video, event });
+        assert_eq!(ready, Reaction::default());
+        assert!(!player.is_loaded());
+        let now = player.state();
+        assert_eq!((now.status, now.place), (PlayerStatus::Paused, 1));
+        assert_eq!((now.position_ms, now.duration_ms), (61_500, Some(200_000)));
+        assert_eq!(now.repeat, Repeat::All);
+        // Nothing is loaded that could be moved, but the place is remembered.
+        assert_eq!(player.control(PlayerCommand::Seek(70_000), 1), None);
+        let play = player.control(PlayerCommand::Resume, 1);
+        assert_eq!(play, load_from("b", 70.0));
+        assert!(player.is_loaded());
+    }
+
+    #[test]
+    fn repeating_and_adding_songs() {
+        let mut player = playing(&["a", "b"], 1);
+        player.control(PlayerCommand::Repeat(Repeat::One), 1);
+        assert_eq!(hear(&mut player, "b", FrameEvent::Ended).command, load("b"));
+        assert_eq!(player.needs_more(), None);
+        player.control(PlayerCommand::Repeat(Repeat::All), 1);
+        assert_eq!(hear(&mut player, "b", FrameEvent::Ended).command, load("a"));
+        player.enqueue(vec![song("x")], true, 1);
+        player.enqueue(vec![song("y")], false, 1);
+        let ids = |player: &OnlinePlayer| -> String {
+            let entries = player.entries().into_iter();
+            entries
+                .map(|e| e.track.title.replace("Song ", ""))
+                .collect()
+        };
+        assert_eq!(ids(&player), "axby");
+        let b = player.entries()[2].index;
+        player.control(PlayerCommand::Remove(b), 1);
+        assert_eq!(ids(&player), "axy");
+        assert_eq!(player.control(PlayerCommand::Next, 1), load("x"));
     }
 
     #[test]
@@ -398,6 +517,6 @@ mod tests {
         let failed = read(r#"{"event":"failed","video":"a","code":150}"#).event;
         assert_eq!(failed, FrameEvent::Failed { code: 150 });
         let sent = serde_json::to_string(&load("a")).expect("written");
-        assert_eq!(sent, r#"{"do":"load","video":"a"}"#);
+        assert_eq!(sent, r#"{"do":"load","video":"a","start":0.0}"#);
     }
 }

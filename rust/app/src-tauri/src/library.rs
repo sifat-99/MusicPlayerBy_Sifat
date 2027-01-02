@@ -6,10 +6,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tauri::{AppHandle, Manager};
 use zofio_core::ipc::{LibraryState, Notice, StartState, events};
-use zofio_core::{Favorites, Settings, Track, TrackKey};
+use zofio_core::{Favorites, Playlist, Session, Settings, Track, TrackKey};
 use zofio_library::{Problem, Scan, Store, StoreError};
 
-use crate::playback;
+use crate::{keeper, playback};
 
 pub struct Library {
     artwork_folder: PathBuf,
@@ -23,6 +23,7 @@ struct Inner {
     tracks: Vec<Track>,
     settings: Settings,
     favorites: Favorites,
+    playlists: Vec<Playlist>,
     scan: ScanStatus,
     needs_permission: bool,
 }
@@ -49,6 +50,7 @@ impl Library {
                 tracks: store.tracks()?,
                 settings: store.settings()?,
                 favorites: store.favorites()?,
+                playlists: store.playlists()?,
                 scan: ScanStatus::Idle,
                 needs_permission: false,
                 store,
@@ -65,12 +67,62 @@ impl Library {
         StartState {
             library: self.state(&inner),
             favorites: inner.favorites.tracks().to_vec(),
+            playlists: inner.playlists.clone(),
+            // Without them the app is still useful.
+            recent: inner.store.recent(keeper::RECENT).unwrap_or_default(),
             settings: inner.settings.clone(),
             player: Default::default(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             is_phone: cfg!(mobile),
             player_page: None,
+            online_session: None,
+            home: None,
+            is_home_fresh: false,
         }
+    }
+
+    /// The songs with these keys. Those that have disappeared are left out.
+    pub fn find(&self, keys: &[TrackKey]) -> Vec<Track> {
+        let inner = self.lock();
+        let by_key: HashMap<TrackKey, &Track> = inner
+            .tracks
+            .iter()
+            .map(|track| (track.key(), track))
+            .collect();
+        keys.iter()
+            .filter_map(|key| by_key.get(key).copied().cloned())
+            .collect()
+    }
+
+    /// What was playing when the app was closed. Without it the app just starts empty.
+    pub fn session(&self) -> Option<Session> {
+        self.lock().store.session().ok().flatten()
+    }
+
+    pub fn save_session(&self, session: Option<&Session>) -> Result<(), StoreError> {
+        self.lock().store.save_session(session)
+    }
+
+    pub fn save_progress(&self, place: usize, position_ms: u64) -> Result<(), StoreError> {
+        self.lock().store.save_progress(place, position_ms)
+    }
+
+    /// Returns the songs played last, newest first.
+    pub fn add_to_history(&self, track: &Track) -> Result<Vec<Track>, StoreError> {
+        let mut inner = self.lock();
+        inner.store.add_to_history(track)?;
+        inner.store.recent(keeper::RECENT)
+    }
+
+    /// Makes a change to the playlists and returns all of them afterwards.
+    pub fn change_playlists(
+        &self,
+        change: impl FnOnce(&mut Store) -> Result<(), StoreError>,
+    ) -> Result<Vec<Playlist>, StoreError> {
+        let mut inner = self.lock();
+        change(&mut inner.store)?;
+        inner.playlists = inner.store.playlists()?;
+        Ok(inner.playlists.clone())
     }
 
     /// The tracks for `keys` and the place of `keys[start]` among them. Tracks that have

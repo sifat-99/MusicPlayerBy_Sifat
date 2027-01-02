@@ -35,6 +35,11 @@ fn find(folder: &Path, name: &str) -> Response<Vec<u8>> {
                 header::CACHE_CONTROL,
                 header::HeaderValue::from_static("max-age=31536000, immutable"),
             );
+            // The window takes its colours from the covers.
+            headers.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                header::HeaderValue::from_static("*"),
+            );
             *response.body_mut() = data;
         }
         None => *response.status_mut() = StatusCode::NOT_FOUND,

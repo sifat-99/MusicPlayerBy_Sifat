@@ -5,6 +5,11 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement, HtmlImageElement};
+use zofio_core::Artwork;
+
+/// The colours of a cover are taken from this many pixels in each direction.
+const SAMPLES: u32 = 24;
 
 fn tauri(module: &str, function: &str) -> Result<Function, JsValue> {
     let mut value: JsValue = js_sys::global().into();
@@ -64,9 +69,61 @@ pub fn on_back_button(handle: impl Fn() + 'static) {
 }
 
 /// The address of a saved picture. It differs between systems, so Tauri makes it.
-pub fn artwork_address(file: &str) -> Option<String> {
+fn artwork_address(file: &str) -> Option<String> {
     tauri("core", "convertFileSrc")
         .and_then(|convert| convert.call2(&JsValue::NULL, &file.into(), &"artwork".into()))
         .ok()?
         .as_string()
+}
+
+/// The address of a cover, about `size` pixels wide if there is a choice.
+pub fn picture(artwork: &Artwork, size: u32) -> Option<String> {
+    match artwork {
+        Artwork::Cached { file } => artwork_address(file),
+        Artwork::Url { url } => Some(match url.rsplit_once("=w") {
+            Some((start, _)) if start.contains("googleusercontent") => {
+                format!("{start}=w{size}-h{size}-l90-rj")
+            }
+            _ => url.clone(),
+        }),
+    }
+}
+
+/// Some pixels of a picture, as RGBA. `None` if it cannot be loaded or may not be read.
+pub async fn read_pixels(address: &str) -> Option<Vec<u8>> {
+    let image = HtmlImageElement::new().ok()?;
+    image.set_cross_origin(Some("anonymous"));
+    image.set_referrer_policy("no-referrer");
+    image.set_src(address);
+    JsFuture::from(image.decode()).await.ok()?;
+    let canvas: HtmlCanvasElement = leptos::prelude::document()
+        .create_element("canvas")
+        .ok()?
+        .unchecked_into();
+    canvas.set_width(SAMPLES);
+    canvas.set_height(SAMPLES);
+    let context: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.unchecked_into();
+    let size = f64::from(SAMPLES);
+    context
+        .draw_image_with_html_image_element_and_dw_and_dh(&image, 0.0, 0.0, size, size)
+        .ok()?;
+    let pixels = context.get_image_data(0.0, 0.0, size, size).ok()?;
+    Some(pixels.data().0)
+}
+
+/// Reads something that [`remember`] has kept on this device.
+pub fn remembered<T: DeserializeOwned>(name: &str) -> Option<T> {
+    let storage = leptos::prelude::window().local_storage().ok()??;
+    let text = storage.get_item(name).ok()??;
+    serde_wasm_bindgen::from_value(js_sys::JSON::parse(&text).ok()?).ok()
+}
+
+/// Keeps something small that the user would not miss much.
+pub fn remember(name: &str, value: &impl Serialize) {
+    let save = || {
+        let text = js_sys::JSON::stringify(&to_js(value).ok()?).ok()?;
+        let storage = leptos::prelude::window().local_storage().ok()??;
+        storage.set_item(name, &String::from(text)).ok()
+    };
+    let _ = save();
 }

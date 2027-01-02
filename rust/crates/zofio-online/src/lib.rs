@@ -13,8 +13,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use thiserror::Error;
 use ureq::Agent;
-use zofio_core::youtube::{OnlineHome, SearchKind};
-use zofio_core::{Track, TrackKey};
+use zofio_core::youtube::{Genre, OnlineHome, SearchKind, Shelf};
+use zofio_core::{Source, Track, TrackKey};
 
 const ADDRESS: &str = "https://music.youtube.com";
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -22,7 +22,11 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const WEBSITE_VERSION: &str = "1.20261201.01.00";
 /// The start page comes in parts. Each has a few rows.
 const HOME_PARTS: usize = 3;
-const HITS: usize = 30;
+/// What the website sends for its buttons "Songs" and "Videos".
+const ONLY_SONGS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
+const ONLY_VIDEOS: &str = "EgWKAQIQAWoKEAkQChAFEAMQBA==";
+/// Asks for songs in a new order.
+const MIXED: &str = "wAEB";
 
 #[derive(Debug, Error)]
 pub enum OnlineError {
@@ -54,65 +58,100 @@ impl Default for YouTubeMusic {
 }
 
 impl YouTubeMusic {
-    /// Up to about 20 songs or videos.
+    /// Up to about 20 songs or music videos.
     pub fn search(&self, text: &str, kind: SearchKind) -> Answer<Vec<Track>> {
-        // What the website sends when only songs, or only videos, are wanted.
-        let only = match kind {
-            SearchKind::Songs => "EgWKAQIIAWoKEAkQBRAKEAMQBA==",
-            SearchKind::Videos => "EgWKAQIQAWoKEAkQChAFEAMQBA==",
+        let params = match kind {
+            SearchKind::Songs => ONLY_SONGS,
+            SearchKind::MusicVideos => ONLY_VIDEOS,
         };
-        let answer = self.ask("search", json!({ "query": text, "params": only }))?;
+        let answer = self.ask("search", json!({ "query": text, "params": params }))?;
         // An empty answer is fine here: nothing was found.
-        Ok(read::tracks(&answer))
+        Ok(read::tracks(&answer, kind))
     }
 
-    /// Today's hits and some playlists.
+    /// Popular songs, mixes and genres.
     pub fn home(&self) -> Answer<OnlineHome> {
-        let (hits, shelves) = std::thread::scope(|scope| {
-            let hits = scope.spawn(|| self.hits());
+        let (popular, shelves, genres) = std::thread::scope(|scope| {
+            let popular = scope.spawn(|| self.popular());
+            let genres = scope.spawn(|| self.genres());
             let shelves = self.shelves();
-            (hits.join().unwrap_or(Err(OnlineError::Unreadable)), shelves)
+            let popular = popular.join().unwrap_or(Err(OnlineError::Unreadable));
+            let genres = genres.join().unwrap_or(Err(OnlineError::Unreadable));
+            (popular, shelves, genres)
         });
         // Half a page is better than none.
-        match (hits, shelves) {
+        match (popular, shelves) {
             (Err(error), Err(_)) => Err(error),
-            (hits, shelves) => Ok(OnlineHome {
-                hits: hits.unwrap_or_default(),
+            (popular, shelves) => Ok(OnlineHome {
+                popular: popular.unwrap_or_default(),
                 shelves: shelves.unwrap_or_default(),
+                genres: genres.unwrap_or_default(),
             }),
         }
     }
 
-    /// The songs of a playlist, at most the first 100.
-    pub fn playlist(&self, id: &str) -> Answer<Vec<Track>> {
-        let answer = self.ask("browse", json!({ "browseId": format!("VL{id}") }))?;
-        some(read::tracks(&answer))
+    /// About 50 songs that fit a playlist, in a new choice and order every time.
+    ///
+    /// The playlists themselves are full of music videos and podcasts. What YouTube Music
+    /// mixes from them is not.
+    pub fn mix(&self, id: &str) -> Answer<Vec<Track>> {
+        let request = json!({
+            "playlistId": format!("RDAMPL{id}"),
+            "params": MIXED,
+            "isAudioOnly": true,
+        });
+        some(read::queue(&self.ask("next", request)?))
+    }
+
+    /// The mixes of a language, a style or a mood.
+    pub fn genre(&self, genre: &Genre) -> Answer<Vec<Shelf>> {
+        let request = json!({ "browseId": genre.page, "params": genre.choice });
+        some(read::shelves(&self.ask("browse", request)?))
     }
 
     /// Songs similar to this one, without the song itself.
-    pub fn similar(&self, video_id: &str) -> Answer<Vec<Track>> {
+    pub fn similar(&self, track: &Track) -> Answer<Vec<Track>> {
+        let Source::Online { video_id } = &track.source else {
+            return Ok(Vec::new());
+        };
+        let songs = self.similar_to(video_id)?;
+        if !songs.is_empty() {
+            return Ok(songs);
+        }
+        // A music video is followed by more music videos. It usually exists as a song too.
+        let artist = track.artist.as_deref().unwrap_or_default();
+        let found = self.search(&format!("{} {artist}", track.title), SearchKind::Songs)?;
+        match found.first().map(|song| &song.source) {
+            Some(Source::Online { video_id }) => some(self.similar_to(video_id)?),
+            _ => Err(OnlineError::Unreadable),
+        }
+    }
+
+    fn similar_to(&self, video_id: &str) -> Answer<Vec<Track>> {
         let request = json!({
             "videoId": video_id,
             "playlistId": format!("RDAMVM{video_id}"),
             "isAudioOnly": true,
         });
-        let answer = self.ask("next", request)?;
         let own = TrackKey::from(format!("yt:{video_id}"));
-        let mut tracks = read::queue(&answer);
+        let mut tracks = read::queue(&self.ask("next", request)?);
         tracks.retain(|track| track.key() != own);
-        some(tracks)
-    }
-
-    fn hits(&self) -> Answer<Vec<Track>> {
-        let charts = self.ask("browse", json!({ "browseId": "FEmusic_charts" }))?;
-        let charts = read::shelves(&charts);
-        let first = charts.iter().flat_map(|shelf| &shelf.playlists).next();
-        let mut tracks = self.playlist(&first.ok_or(OnlineError::Unreadable)?.id)?;
-        tracks.truncate(HITS);
         Ok(tracks)
     }
 
-    fn shelves(&self) -> Answer<Vec<zofio_core::youtube::Shelf>> {
+    fn popular(&self) -> Answer<Vec<Track>> {
+        let charts = self.ask("browse", json!({ "browseId": "FEmusic_charts" }))?;
+        let charts = read::shelves(&charts);
+        let first = charts.iter().flat_map(|shelf| &shelf.mixes).next();
+        self.mix(&first.ok_or(OnlineError::Unreadable)?.id)
+    }
+
+    fn genres(&self) -> Answer<Vec<Genre>> {
+        let page = json!({ "browseId": "FEmusic_moods_and_genres" });
+        some(read::genres(&self.ask("browse", page)?))
+    }
+
+    fn shelves(&self) -> Answer<Vec<Shelf>> {
         let mut answer = self.ask("browse", json!({ "browseId": "FEmusic_home" }))?;
         let mut shelves = read::shelves(&answer);
         for _ in 1..HOME_PARTS {

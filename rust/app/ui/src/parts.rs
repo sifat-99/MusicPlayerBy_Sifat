@@ -1,20 +1,30 @@
 //! Pieces that several screens use.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use leptos::{ev, html, prelude::*};
 use zofio_core::{Artwork, Track, library};
 
-use crate::app::{App, Songs, use_app};
+use crate::app::{Songs, use_app};
 use crate::bridge;
 use crate::icon::{Glyph, Icon, IconButton};
+use crate::sheet::{Sheet, Spot};
 
 /// Height of a row in a [`VirtualList`] at normal text size. Must match `--row` in
 /// `style.css`.
-const ROW_HEIGHT: f64 = 68.0;
+const ROW_HEIGHT: f64 = 66.0;
 /// Rows drawn above and below the visible part, so that fast scrolling shows no gaps.
 const EXTRA_ROWS: usize = 8;
-pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
+/// Rows come in one after the other when a list opens, for this long.
+const ENTRANCE: Duration = Duration::from_millis(900);
+/// Shorter lists need no A-Z bar.
+const LETTERS_FROM: usize = 30;
+/// Picture servers refuse when they are asked for many pictures at once. Waits this long
+/// before asking again, then twice as long, and so on.
+const ASK_AGAIN: u64 = 700;
+const MOST_TRIES: u32 = 4;
+pub const UNKNOWN_ARTIST: &str = "Unknown artist";
 
 pub fn artist_name(track: &Track) -> String {
     track.artist.clone().unwrap_or(UNKNOWN_ARTIST.to_owned())
@@ -41,52 +51,67 @@ pub fn count(number: usize, thing: &str) -> String {
 pub fn Picture(
     artwork: Option<Artwork>,
     #[prop(default = Icon::Note)] fallback: Icon,
+    /// About how many pixels wide it should be.
+    #[prop(default = 226)]
+    size: u32,
 ) -> impl IntoView {
-    let address = artwork.and_then(|artwork| match artwork {
-        Artwork::Url { url } => Some(url),
-        Artwork::Cached { file } => bridge::artwork_address(&file),
-    });
-    let broken = RwSignal::new(false);
+    let address = artwork.and_then(|artwork| bridge::picture(&artwork, size));
+    let attempt = RwSignal::new(Some(0));
+    let has_loaded = RwSignal::new(false);
+    let failed = move |_| {
+        let Some(number) = attempt.get_untracked() else {
+            return;
+        };
+        attempt.set(None);
+        if number < MOST_TRIES {
+            let wait = (ASK_AGAIN << number) as f64 * (1.0 + js_sys::Math::random());
+            set_timeout(
+                move || {
+                    let _ = attempt.try_set(Some(number + 1));
+                },
+                Duration::from_millis(wait as u64),
+            );
+        }
+    };
     view! {
         <span class="picture">
             <Glyph icon=fallback />
-            {address
-                .map(|address| {
+            {move || {
+                let address = address.clone().filter(|_| attempt.get().is_some())?;
+                Some(
                     view! {
-                        <Show when=move || !broken.get()>
-                            <img
-                                src=address.clone()
-                                alt=""
-                                loading="lazy"
-                                referrerpolicy="no-referrer"
-                                decoding="async"
-                                on:error=move |_| broken.set(true)
-                            />
-                        </Show>
-                    }
-                })}
+                        <img
+                            src=address
+                            alt=""
+                            loading="lazy"
+                            referrerpolicy="no-referrer"
+                            decoding="async"
+                            draggable="false"
+                            class:loaded=has_loaded
+                            on:load=move |_| has_loaded.set(true)
+                            on:error=failed
+                        />
+                    },
+                )
+            }}
         </span>
     }
 }
 
+/// The top of a page that was opened from another one.
 #[component]
-pub fn Header(
-    #[prop(into)] title: String,
-    #[prop(optional, into)] detail: Signal<String>,
+pub fn TopBar(
+    #[prop(into)] title: Signal<String>,
+    /// Whether the title is shown. It waits for the large one on the page to scroll away.
+    #[prop(default = Signal::stored(true), into)]
+    has_title: Signal<bool>,
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
     let app = use_app();
     view! {
-        <header class="header">
-            <Show when=move || app.can_go_back()>
-                <IconButton icon=Icon::Back label="Back" on_press=move || app.go_back() />
-            </Show>
-            <div class="header-text">
-                <h1>{title}</h1>
-                <Show when=move || !detail.get().is_empty()>
-                    <p>{detail}</p>
-                </Show>
-            </div>
+        <header class="top-bar" class:solid=has_title>
+            <IconButton icon=Icon::Back label="Back" on_press=move || app.go_back() />
+            <h1 dir="auto">{title}</h1>
             {children.map(|children| children())}
         </header>
     }
@@ -132,6 +157,28 @@ pub fn Empty(icon: Icon, #[prop(into)] text: Signal<String>) -> impl IntoView {
             <p>{text}</p>
         </div>
     }
+}
+
+/// Shown when something from the internet will not come.
+#[component]
+pub fn Missing(reason: String, on_retry: impl Fn() + 'static) -> impl IntoView {
+    view! {
+        <div class="empty">
+            <Glyph icon=Icon::Radio />
+            <p>{reason}</p>
+            <button class="button" on:click=move |_| on_retry()>
+                <Glyph icon=Icon::Refresh />
+                "Try again"
+            </button>
+        </div>
+    }
+}
+
+/// Grey rows while a list is on its way.
+#[component]
+pub fn WaitingRows(#[prop(default = 9)] rows: usize) -> impl IntoView {
+    let rows = (0..rows).map(|_| view! { <div class="ghost-row"></div> });
+    view! { <div class="ghosts" aria-label="Loading">{rows.collect_view()}</div> }
 }
 
 /// Shown instead of an empty library, with a way to fill it.
@@ -206,22 +253,46 @@ pub fn VirtualList<T: Clone + Send + Sync + 'static>(
     /// The list goes back to the top when this changes.
     #[prop(optional, into)]
     query: Signal<String>,
+    /// Scrolls together with the rows, above them.
+    #[prop(optional, into)]
+    above: Option<ViewFn>,
+    /// Is told how far the list has been scrolled.
+    #[prop(optional)]
+    scrolled: Option<RwSignal<f64>>,
 ) -> impl IntoView {
     let app = use_app();
     let area = NodeRef::<html::Div>::new();
+    let head = NodeRef::<html::Div>::new();
     let top = RwSignal::new(0.0);
     let height = RwSignal::new(0.0);
+    let is_new = RwSignal::new(true);
+    set_timeout(
+        move || {
+            let _ = is_new.try_set(false);
+        },
+        ENTRANCE,
+    );
     let row_height =
         Memo::new(move |_| ROW_HEIGHT * f64::from(app.settings.with(|s| s.font_scale)));
+    let head_height = move || {
+        let head = head.get_untracked();
+        head.map_or(0.0, |head| f64::from(head.offset_height()))
+    };
     let measure = move || {
         if let Some(area) = area.get_untracked() {
-            top.set(f64::from(area.scroll_top()));
+            let scroll = f64::from(area.scroll_top());
+            top.set((scroll - head_height()).max(0.0));
             height.set(f64::from(area.client_height()));
+            if let Some(scrolled) = scrolled {
+                scrolled.set(scroll);
+            }
         }
     };
     let scroll_to = move |index: usize| {
         if let Some(area) = area.get_untracked() {
-            area.set_scroll_top((index as f64 * row_height.get_untracked()) as i32);
+            let rows = index as f64 * row_height.get_untracked();
+            let above = if index == 0 { 0.0 } else { head_height() };
+            area.set_scroll_top((above + rows) as i32);
             measure();
         }
     };
@@ -253,9 +324,11 @@ pub fn VirtualList<T: Clone + Send + Sync + 'static>(
     };
     view! {
         <div class="virtual">
-            <div class="virtual-area" node_ref=area on:scroll=move |_| measure()>
+            <div class="virtual-area scroll" node_ref=area on:scroll=move |_| measure()>
+                {above.map(|above| view! { <div node_ref=head>{above.run()}</div> })}
                 <div
                     class="virtual-rows"
+                    class:entering=is_new
                     role="list"
                     style:height=move || {
                         format!("{}px", items.with(|items| items.len()) as f64 * row_height.get())
@@ -269,6 +342,7 @@ pub fn VirtualList<T: Clone + Send + Sync + 'static>(
                                 <div
                                     class="virtual-row"
                                     role="listitem"
+                                    style=("--turn", index.saturating_sub(first).min(12).to_string())
                                     style:top=move || {
                                         format!("{}px", index as f64 * row_height.get())
                                     }
@@ -289,7 +363,12 @@ pub fn VirtualList<T: Clone + Send + Sync + 'static>(
                                 Some(letters.iter().take_while(|(_, at)| *at <= first).last()?.0)
                             })
                     });
-                    view! { <LetterBar letters current on_choose=scroll_to /> }
+                    let is_long = move || items.with(|items| items.len()) >= LETTERS_FROM;
+                    view! {
+                        <Show when=is_long>
+                            <LetterBar letters current on_choose=scroll_to />
+                        </Show>
+                    }
                 })}
         </div>
     }
@@ -376,6 +455,11 @@ pub fn SongList(
     /// Queues only the chosen song. Online, similar ones follow by themselves.
     #[prop(optional)]
     alone: bool,
+    /// The playlist that these songs are in.
+    #[prop(optional)]
+    playlist: Option<i64>,
+    #[prop(optional, into)] above: Option<ViewFn>,
+    #[prop(optional)] scrolled: Option<RwSignal<f64>>,
 ) -> impl IntoView {
     let app = use_app();
     let positions = letters.then(|| {
@@ -388,12 +472,16 @@ pub fn SongList(
         let on_choose = move || {
             let songs = songs.get_untracked();
             match songs.get(index) {
-                Some(song) if alone => app.choose(std::slice::from_ref(song), 0),
+                Some(song) if alone => {
+                    app.remember_search();
+                    app.choose(std::slice::from_ref(song), 0);
+                }
                 _ => app.choose(&songs, index),
             }
         };
-        view! { <SongRow app song is_current=move || app.current.get() == Some(key.clone()) on_choose /> }
-            .into_any()
+        let spot = playlist.map_or(Spot::List, |list| Spot::Playlist(list, index));
+        let is_current = move || app.current.get() == Some(key.clone());
+        view! { <SongRow song spot is_current on_choose /> }.into_any()
     };
     let key = |song: &Track| {
         format!(
@@ -405,32 +493,59 @@ pub fn SongList(
             song.duration_ms
         )
     };
+    let scrolled = scrolled.unwrap_or_else(|| RwSignal::new(0.0));
+    let above = above.unwrap_or_else(|| ViewFn::from(|| ()));
     match positions {
-        Some(letters) => view! { <VirtualList items=songs key row letters query /> }.into_any(),
-        None => view! { <VirtualList items=songs key row query /> }.into_any(),
+        Some(letters) => {
+            view! { <VirtualList items=songs key row letters query above scrolled /> }.into_any()
+        }
+        None => view! { <VirtualList items=songs key row query above scrolled /> }.into_any(),
     }
 }
 
 #[component]
 pub fn SongRow(
-    app: App,
     song: Track,
+    /// Where the row is, for its menu.
+    spot: Spot,
     is_current: impl Fn() -> bool + Send + Sync + 'static,
     on_choose: impl Fn() + 'static,
 ) -> impl IntoView {
+    let app = use_app();
     let is_current = Memo::new(move |_| is_current());
     let key = song.key();
     let is_favorite = Memo::new(move |_| app.is_favorite(&key));
     let artist = artist_name(&song);
-    let favorite = song.clone();
+    let on_this_device = !song.is_online();
+    let menu = {
+        let song = song.clone();
+        move || {
+            let song = song.clone();
+            app.sheet.set(Some(Sheet::Song { song, spot }));
+        }
+    };
+    let open_menu = menu.clone();
     view! {
-        <div class="song" class:current=is_current>
+        <div
+            class="song"
+            class:current=is_current
+            // A long touch, or the right mouse button.
+            on:contextmenu=move |event| {
+                event.prevent_default();
+                menu();
+            }
+        >
             <button
                 class="song-main"
                 aria-current=move || is_current.get().then_some("true")
                 on:click=move |_| on_choose()
             >
-                <Picture artwork=song.artwork />
+                <span class="song-cover">
+                    <Picture artwork=song.artwork />
+                    <Show when=move || is_current.get()>
+                        <Playing />
+                    </Show>
+                </span>
                 <span class="song-text">
                     <span class="song-title" dir="auto">
                         {song.title}
@@ -439,25 +554,44 @@ pub fn SongRow(
                         {artist}
                     </span>
                 </span>
-                <Show when=move || is_current.get()>
-                    <span class="playing" class:moving=app.playing>
-                        <Glyph icon=Icon::Waves />
+                <Show when=move || is_favorite.get()>
+                    <span class="song-mark">
+                        <Glyph icon=Icon::Heart />
                     </span>
                 </Show>
-                <span class="song-time">{song.duration_ms.map(clock)}</span>
+                <span class="song-time" class:here=on_this_device>
+                    {song.duration_ms.map(clock)}
+                </span>
             </button>
-            <FavoriteButton app is_favorite on_press=move || app.toggle_favorite(favorite.clone()) />
+            <IconButton class="song-more" icon=Icon::More label="More" on_press=open_menu />
         </div>
     }
 }
 
+/// Bars that move with the music.
 #[component]
-pub fn FavoriteButton(
-    app: App,
-    #[prop(into)] is_favorite: Signal<bool>,
-    on_press: impl Fn() + 'static,
-) -> impl IntoView {
-    let _ = app;
+pub fn Playing() -> impl IntoView {
+    let app = use_app();
+    view! {
+        <span class="bars" class:still=move || !app.playing.get() aria-hidden="true">
+            <i></i>
+            <i></i>
+            <i></i>
+            <i></i>
+        </span>
+    }
+}
+
+#[component]
+pub fn FavoriteButton(track: Memo<Option<Track>>) -> impl IntoView {
+    let app = use_app();
+    let is_favorite = Memo::new(move |_| {
+        track.with(|track| {
+            track
+                .as_ref()
+                .is_some_and(|track| app.is_favorite(&track.key()))
+        })
+    });
     view! {
         <IconButton
             class="favorite"
@@ -466,10 +600,18 @@ pub fn FavoriteButton(
                 if is_favorite.get() { Icon::Heart } else { Icon::HeartOutline }
             })
             label=Signal::derive(move || {
-                let text = if is_favorite.get() { "Remove from favorites" } else { "Add to favorites" };
+                let text = if is_favorite.get() {
+                    "Remove from favorites"
+                } else {
+                    "Add to favorites"
+                };
                 text.to_owned()
             })
-            on_press
+            on_press=move || {
+                if let Some(track) = track.get_untracked() {
+                    app.toggle_favorite(track);
+                }
+            }
         />
     }
 }

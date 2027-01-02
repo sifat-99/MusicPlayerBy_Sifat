@@ -4,16 +4,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Artwork, Track};
 
+/// What to search for. Podcasts, films and what users have uploaded are never shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchKind {
+    /// As sound, with nothing but the cover to see.
     #[default]
     Songs,
-    Videos,
+    MusicVideos,
 }
 
+/// Songs that go together, chosen by YouTube Music. Opening it again brings other songs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Playlist {
+pub struct Mix {
+    /// The playlist that the songs are chosen from.
     pub id: String,
     pub title: String,
     /// Usually some of the artists.
@@ -21,28 +25,44 @@ pub struct Playlist {
     pub artwork: Option<Artwork>,
 }
 
-/// A row of playlists with something in common.
+/// A row of mixes with something in common.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shelf {
     pub title: String,
-    pub playlists: Vec<Playlist>,
+    pub mixes: Vec<Mix>,
+}
+
+/// A language, a style or a mood.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Genre {
+    pub title: String,
+    /// What to ask YouTube Music for.
+    pub page: String,
+    pub choice: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnlineHome {
-    /// Today's most played.
-    pub hits: Vec<Track>,
+    /// Songs like the most played ones of today.
+    pub popular: Vec<Track>,
     pub shelves: Vec<Shelf>,
+    pub genres: Vec<Genre>,
 }
 
 /// What `player.js` can be asked to do.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum FrameCommand {
-    Load { video: String },
+    /// `start` is in seconds.
+    Load {
+        video: String,
+        start: f64,
+    },
     Play,
     Pause,
-    Seek { seconds: f64 },
+    Seek {
+        seconds: f64,
+    },
     Stop,
 }
 

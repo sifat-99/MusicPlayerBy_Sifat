@@ -26,6 +26,8 @@ pub enum Event {
         #[serde(rename = "positionMs")]
         position_ms: u64,
     },
+    /// The user swiped the app away.
+    Close,
     /// The app came to the front.
     Shown,
     /// The app can no longer be seen.

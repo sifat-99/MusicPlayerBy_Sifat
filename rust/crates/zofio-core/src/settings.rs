@@ -16,7 +16,11 @@ pub enum AppMode {
 pub struct Settings {
     /// `None` until the user has chosen a mode on first launch.
     pub mode: Option<AppMode>,
-    /// Accent colour as 0xRRGGBB.
+    /// Whether music videos can be searched for. Otherwise there are only songs.
+    pub music_videos: bool,
+    /// Whether the app takes its colours from the cover of the current song.
+    pub cover_colors: bool,
+    /// As 0xRRGGBB, for when there is no cover to take the colours from.
     pub accent_color: u32,
     pub font_scale: f32,
     pub min_duration_secs: u32,
@@ -29,6 +33,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: None,
+            music_videos: false,
+            cover_colors: true,
             accent_color: 0xED_C2_5E,
             font_scale: 1.0,
             min_duration_secs: 0,

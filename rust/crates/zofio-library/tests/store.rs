@@ -1,5 +1,5 @@
 use rusqlite::Connection;
-use zofio_core::{AppMode, Artwork, Favorites, Settings, Source, Track};
+use zofio_core::{AppMode, Artwork, Favorites, Queue, Session, Settings, Source, Track};
 use zofio_library::{FileStamp, IndexedTrack, Store, StoreError};
 
 fn file(path: &str) -> Track {
@@ -27,6 +27,8 @@ fn everything_survives_a_restart() {
         min_duration_secs: 30,
         ignored_paths: vec!["/গান".into()],
         music_paths: vec!["/b".into(), "/a".into()],
+        music_videos: true,
+        cover_colors: false,
     };
     let mut online = Track::new(
         Source::Online {
@@ -92,6 +94,68 @@ fn removing_a_favorite_is_saved() {
 }
 
 #[test]
+fn what_was_playing_is_saved_in_small_steps() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("zofio.db");
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.session().unwrap(), None);
+    store.save_progress(1, 5).unwrap();
+    assert_eq!(store.session().unwrap(), None);
+
+    let mut queue = Queue::default();
+    queue.play(vec![file("/a.mp3"), file("/b.mp3")], 0, 1);
+    let session = Session {
+        queue,
+        position_ms: 1000,
+        duration_ms: Some(9000),
+        speed: 1.25,
+        pitch: 1.0,
+    };
+    store.save_session(Some(&session)).unwrap();
+    store.save_progress(1, 2000).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let saved = store.session().unwrap().unwrap();
+    assert_eq!(saved.queue.current(), Some(&file("/b.mp3")));
+    assert_eq!((saved.position_ms, saved.speed), (2000, 1.25));
+    store.save_session(None).unwrap();
+    assert_eq!(store.session().unwrap(), None);
+}
+
+#[test]
+fn played_songs_are_listed_once_and_newest_first() {
+    let mut store = Store::open_in_memory().unwrap();
+    for path in ["/a.mp3", "/b.mp3", "/c.mp3", "/a.mp3"] {
+        store.add_to_history(&file(path)).unwrap();
+    }
+    let recent = store.recent(2).unwrap();
+    assert_eq!(recent, [file("/a.mp3"), file("/c.mp3")]);
+    for number in 0..520 {
+        store
+            .add_to_history(&file(&format!("/{number}.mp3")))
+            .unwrap();
+    }
+    assert_eq!(store.recent(9999).unwrap().len(), 500);
+}
+
+#[test]
+fn playlists_can_be_made_changed_and_deleted() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.add_playlist("Rain", &[file("/a.mp3")]).unwrap();
+    store.add_playlist("Road", &[]).unwrap();
+    let mut rain = store.playlists().unwrap().remove(0);
+    rain.name = "Storm".to_owned();
+    rain.tracks.push(file("/b.mp3"));
+    store.save_playlist(&rain).unwrap();
+    let all = store.playlists().unwrap();
+    assert_eq!((&all[0], all[1].name.as_str()), (&rain, "Road"));
+    store.delete_playlist(rain.id).unwrap();
+    store.save_playlist(&rain).unwrap();
+    assert_eq!(store.playlists().unwrap().len(), 1, "deleted for good");
+}
+
+#[test]
 fn a_database_from_a_newer_app_is_left_untouched() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("zofio.db");
@@ -107,4 +171,36 @@ fn a_database_from_a_newer_app_is_left_untouched() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
     assert_eq!(version, 99);
+}
+
+#[test]
+fn a_database_from_the_previous_version_keeps_its_data() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("zofio.db");
+    let mut favorites = Favorites::default();
+    favorites.toggle(&file("/a.mp3"));
+    let settings = Settings {
+        font_scale: 1.2,
+        ..Settings::default()
+    };
+    let mut store = Store::open(&path).unwrap();
+    store.save_settings(&settings).unwrap();
+    store.save_favorites(&favorites).unwrap();
+    drop(store);
+    // What version 2 of the database added.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "DROP TABLE session; DROP TABLE history; DROP TABLE playlists;
+             DELETE FROM settings WHERE name IN ('music_videos', 'cover_colors');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.settings().unwrap(), settings);
+    assert_eq!(store.favorites().unwrap(), favorites);
+    assert_eq!(store.session().unwrap(), None);
+    assert!(store.playlists().unwrap().is_empty());
+    assert!(store.recent(5).unwrap().is_empty());
 }

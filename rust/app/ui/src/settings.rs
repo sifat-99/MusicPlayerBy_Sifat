@@ -8,7 +8,7 @@ use zofio_core::{folder, library};
 use crate::app::{Page, use_app};
 use crate::color;
 use crate::icon::{Glyph, Icon, IconButton};
-use crate::parts::{AddSongs, Header, Slider};
+use crate::parts::{AddSongs, Slider, TopBar};
 
 #[component]
 pub fn SettingsPage() -> impl IntoView {
@@ -80,12 +80,28 @@ pub fn SettingsPage() -> impl IntoView {
         })
     };
     view! {
-        <Header title="Settings" />
+        <TopBar title=Signal::stored("Settings".to_owned()) />
         <div class="scroll settings">
             <h2>"Appearance"</h2>
             <div class="panel">
+                <Switch
+                    title="Colors from the cover"
+                    note="The app changes its colors with every song"
+                    is_on=Signal::derive(move || app.settings.with(|s| s.cover_colors))
+                    on_change=move |is_on| app.change_settings(|s| s.cover_colors = is_on)
+                />
                 <Colors />
                 <TextSize />
+            </div>
+
+            <h2>"YouTube Music"</h2>
+            <div class="panel">
+                <Switch
+                    title="Music videos"
+                    note="Lets you search for music videos too. Otherwise there are only songs."
+                    is_on=Signal::derive(move || app.settings.with(|s| s.music_videos))
+                    on_change=move |is_on| app.change_settings(|s| s.music_videos = is_on)
+                />
             </div>
 
             <h2>"Music folders"</h2>
@@ -124,7 +140,7 @@ pub fn SettingsPage() -> impl IntoView {
             <div class="panel">
                 <button
                     class="line choice"
-                    on:click=move |_| app.open(Page::Effects { from_player: false })
+                    on:click=move |_| app.open(Page::Effects)
                 >
                     <Glyph icon=Icon::Effects />
                     <span class="line-text">"Speed and pitch"</span>
@@ -170,6 +186,28 @@ pub fn SettingsPage() -> impl IntoView {
 }
 
 #[component]
+fn Switch(
+    title: &'static str,
+    note: &'static str,
+    #[prop(into)] is_on: Signal<bool>,
+    on_change: impl Fn(bool) + 'static,
+) -> impl IntoView {
+    view! {
+        <label class="setting switch">
+            <span>
+                {title} <small>{note}</small>
+            </span>
+            <input
+                type="checkbox"
+                role="switch"
+                prop:checked=is_on
+                on:change:target=move |event| on_change(event.target().checked())
+            />
+        </label>
+    }
+}
+
+#[component]
 fn FolderLine(
     path: String,
     #[prop(optional)] note: &'static str,
@@ -192,8 +230,8 @@ fn Colors() -> impl IntoView {
     let app = use_app();
     view! {
         <div class="setting">
-            <span>"Accent color"</span>
-            <div class="colors" role="group" aria-label="Accent color">
+            <span>"Color when there is no cover"</span>
+            <div class="colors" role="group" aria-label="Color">
                 {color::CHOICES
                     .iter()
                     .map(|&(name, value)| {
@@ -289,7 +327,7 @@ pub fn EffectsPage() -> impl IntoView {
     let set_speed = move |to: f64| app.control(PlayerCommand::Speed(f64::from(step(to))));
     let set_pitch = move |to: f64| app.control(PlayerCommand::Pitch(f64::from(step(to))));
     view! {
-        <Header title="Speed and pitch" />
+        <TopBar title=Signal::stored("Speed and pitch".to_owned()) />
         <div class="scroll settings">
             <div class="panel">
                 <div class="setting">

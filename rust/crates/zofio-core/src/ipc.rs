@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Settings, Track};
+use crate::youtube::OnlineHome;
+use crate::{Playlist, Repeat, Session, Settings, Track};
 
 /// Event names, sent from the background part to the window.
 pub mod events {
@@ -12,6 +13,8 @@ pub mod events {
     pub const LIBRARY: &str = "library";
     /// Carries a [`super::Notice`].
     pub const NOTICE: &str = "notice";
+    /// Carries the songs played last, newest first.
+    pub const RECENT: &str = "recent";
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +34,7 @@ pub struct PlayerState {
     pub position_ms: u64,
     pub duration_ms: Option<u64>,
     pub shuffle: bool,
+    pub repeat: Repeat,
     pub speed: f64,
     pub pitch: f64,
     /// Changes whenever the queue does, so that the window knows to fetch it again.
@@ -48,6 +52,7 @@ impl Default for PlayerState {
             position_ms: 0,
             duration_ms: None,
             shuffle: false,
+            repeat: Repeat::Off,
             speed: 1.0,
             pitch: 1.0,
             queue_revision: 0,
@@ -78,6 +83,9 @@ pub enum PlayerCommand {
     /// Milliseconds.
     Seek(u64),
     Shuffle(bool),
+    Repeat(Repeat),
+    /// Takes a track out of the queue. Index from a [`QueueEntry`].
+    Remove(usize),
     Speed(f64),
     Pitch(f64),
 }
@@ -98,6 +106,9 @@ pub struct StartState {
     pub library: LibraryState,
     /// Oldest first.
     pub favorites: Vec<Track>,
+    pub playlists: Vec<Playlist>,
+    /// The songs played last, newest first.
+    pub recent: Vec<Track>,
     pub settings: Settings,
     pub player: PlayerState,
     pub version: String,
@@ -105,6 +116,13 @@ pub struct StartState {
     pub is_phone: bool,
     /// Address of the page that holds YouTube's player.
     pub player_page: Option<String>,
+    /// What was playing when the app was closed, if it came from the internet. Songs on the
+    /// device are already in `player`.
+    pub online_session: Option<Session>,
+    /// What Home showed last, to have something to show at once.
+    pub home: Option<OnlineHome>,
+    /// Whether `home` is new enough to keep.
+    pub is_home_fresh: bool,
 }
 
 /// Pages that the app can open in the browser.

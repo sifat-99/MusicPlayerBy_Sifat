@@ -6,19 +6,29 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 use zofio_audio::Player;
 use zofio_core::ipc::{OutsidePage, PlayerCommand, QueueEntry, StartState};
-use zofio_core::{Settings, Track, TrackKey};
+use zofio_core::{Playlist, Settings, Track, TrackKey};
 
+use crate::keeper::{self, Keeper};
 use crate::library::{self, Library};
-use crate::online::Online;
+use crate::online::{self, Online};
 use crate::playback;
 
 type Answer<T> = Result<T, String>;
 
 #[tauri::command]
-pub fn start(library: State<Library>, player: State<Player>, online: State<Online>) -> StartState {
+pub fn start(
+    library: State<Library>,
+    player: State<Player>,
+    online: State<Online>,
+    keeper: State<Keeper>,
+) -> StartState {
+    let (home, is_home_fresh) = online::saved_home(&online);
     StartState {
         player: playback::state(&player),
         player_page: online.player_page.clone(),
+        online_session: keeper::online_session(&keeper, &library),
+        home,
+        is_home_fresh,
         ..library.start_state()
     }
 }
@@ -38,6 +48,12 @@ pub fn play(
     Ok(())
 }
 
+/// Adds songs after the current one, or at the end of the queue.
+#[tauri::command]
+pub fn enqueue(library: State<Library>, player: State<Player>, keys: Vec<TrackKey>, is_next: bool) {
+    player.enqueue(library.find(&keys), is_next);
+}
+
 #[tauri::command]
 pub fn queue(player: State<Player>) -> Vec<QueueEntry> {
     player.queue()
@@ -54,6 +70,8 @@ pub fn control(player: State<Player>, command: PlayerCommand) {
         PlayerCommand::JumpTo(index) => player.jump_to(index),
         PlayerCommand::Seek(millis) => player.seek(Duration::from_millis(millis)),
         PlayerCommand::Shuffle(shuffle) => player.set_shuffle(shuffle),
+        PlayerCommand::Repeat(repeat) => player.set_repeat(repeat),
+        PlayerCommand::Remove(index) => player.remove(index),
         PlayerCommand::Speed(speed) => player.set_speed(speed),
         PlayerCommand::Pitch(pitch) => player.set_pitch(pitch),
     }
@@ -63,6 +81,32 @@ pub fn control(player: State<Player>, command: PlayerCommand) {
 #[tauri::command]
 pub fn toggle_favorite(library: State<Library>, track: Track) -> Answer<Vec<Track>> {
     library.toggle_favorite(&track).map_err(|e| e.to_string())
+}
+
+/// Returns all playlists afterwards, like the other playlist commands.
+#[tauri::command]
+pub fn add_playlist(
+    library: State<Library>,
+    name: String,
+    tracks: Vec<Track>,
+) -> Answer<Vec<Playlist>> {
+    library
+        .change_playlists(|store| store.add_playlist(&name, &tracks))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_playlist(library: State<Library>, playlist: Playlist) -> Answer<Vec<Playlist>> {
+    library
+        .change_playlists(|store| store.save_playlist(&playlist))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_playlist(library: State<Library>, id: i64) -> Answer<Vec<Playlist>> {
+    library
+        .change_playlists(|store| store.delete_playlist(id))
+        .map_err(|e| e.to_string())
 }
 
 /// Returns the settings as they were saved.

@@ -8,6 +8,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use zofio_audio::{Event, Player};
 use zofio_core::ipc::{Notice, PlayerState, PlayerStatus, events};
 
+use crate::keeper;
+
 #[cfg(target_os = "android")]
 use crate::android as system_controls;
 #[cfg(desktop)]
@@ -34,6 +36,7 @@ pub fn state(player: &Player) -> PlayerState {
         position_ms: millis(now.position),
         duration_ms: now.duration.map(millis),
         shuffle: now.shuffle,
+        repeat: now.repeat,
         speed: now.speed,
         pitch: now.pitch,
         queue_revision: now.queue_revision,
@@ -57,6 +60,7 @@ pub fn report(app: AppHandle, player_events: Receiver<Event>) {
                 Ok(Event::Changed | Event::QueueEnded) => None,
                 Err(RecvTimeoutError::Timeout) => {
                     let now = state(&app.state::<Player>());
+                    keeper::follow(&app, &now);
                     #[cfg(not(target_os = "ios"))]
                     if was_moved(&last, &now) {
                         system_controls::update(&app, &now);
@@ -77,6 +81,7 @@ pub fn report(app: AppHandle, player_events: Receiver<Event>) {
                 send(&app, events::NOTICE, Notice { text, is_error });
             }
             let now = state(&app.state::<Player>());
+            keeper::follow(&app, &now);
             #[cfg(not(target_os = "ios"))]
             {
                 system_controls::update(&app, &now);

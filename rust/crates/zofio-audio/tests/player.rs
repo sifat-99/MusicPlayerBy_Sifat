@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use common::{LEN, RATE, fixture, worst_error};
 use zofio_audio::output::{Feed, OutputDevice};
 use zofio_audio::{Event, Player, Snapshot, Status};
-use zofio_core::{Source, Track};
+use zofio_core::{Repeat, Session, Source, Track};
 
 const PATIENCE: Duration = Duration::from_secs(5);
 /// Fades last 256 frames.
@@ -267,6 +267,89 @@ fn shuffle_keeps_the_song_going_even_when_the_next_one_was_ready() {
     assert_eq!(visited, order);
     visited.sort_unstable();
     assert_eq!(visited, (0..20).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_closed_app_goes_on_where_it_was() {
+    let before = Rig::playing(&both());
+    assert_eq!(Rig::new().player.session(), None);
+    before.player.next();
+    before.wait("next", |now| now.place == 1);
+    before.player.seek(Duration::from_millis(700));
+    before.player.set_repeat(Repeat::All);
+    before.player.set_speed(1.5);
+    before.wait("everything", |now| {
+        now.speed == 1.5 && now.repeat == Repeat::All && near(now.position, 0.7)
+    });
+    let session = before.player.session().expect("something plays");
+    assert_eq!(session.position_ms, 700);
+
+    let rig = Rig::new();
+    rig.player.restore(Session {
+        speed: 1.0,
+        ..session
+    });
+    let now = rig.wait("the same place", |now| now.status == Status::Paused);
+    assert_eq!((now.place, now.repeat), (1, Repeat::All));
+    assert_eq!(now.track, Some(song("b.flac")));
+    assert!(near(now.position, 0.7) && now.duration.is_some(), "{now:?}");
+    assert_eq!(rig.speaker.opened.load(Ordering::SeqCst), 0, "silent");
+    rig.player.resume();
+    rig.wait("playing", |now| now.status == Status::Playing);
+    let b = frames(rig.player.snapshot().duration.unwrap().as_secs_f64());
+    assert_tone(&rig.hear(frames(0.3)), b + frames(0.7));
+}
+
+#[test]
+fn a_song_can_repeat_without_a_break() {
+    let rig = Rig::playing(&[song("a.flac")]);
+    let length = frames(rig.player.snapshot().duration.unwrap().as_secs_f64());
+    rig.player.set_repeat(Repeat::One);
+    rig.wait("repeat", |now| now.repeat == Repeat::One);
+    let heard = rig.hear(3 * length);
+    for round in 1..3 {
+        let begin = round * length * 2;
+        assert!(worst_error(&heard[begin..begin + 2 * length], RATE, 0) < 0.001);
+    }
+    assert_eq!(rig.player.snapshot().status, Status::Playing);
+}
+
+#[test]
+fn a_song_can_be_put_before_one_that_was_ready() {
+    let rig = Rig::playing(&both());
+    let length = frames(rig.player.snapshot().duration.unwrap().as_secs_f64());
+    rig.hear(length - frames(0.1));
+    rig.settle();
+    rig.player.enqueue(vec![song("a.flac")], true);
+    rig.player.enqueue(vec![song("a.flac")], false);
+    rig.wait("four songs", |_| rig.player.queue_length() == 4);
+    rig.hear(frames(0.2));
+    let now = rig.wait("the new song", |now| now.place == 1);
+    assert_eq!(now.track, Some(song("a.flac")));
+    // The song that plays stays, others go.
+    for index in [1, 0] {
+        rig.player.remove(index);
+    }
+    rig.wait("one less", |now| now.place == 0);
+    assert_eq!(rig.player.queue_length(), 3);
+
+    let empty = Rig::new();
+    empty.player.enqueue(vec![song("b.flac")], false);
+    empty.wait("playing", |now| now.status == Status::Playing);
+}
+
+#[test]
+fn repeating_ends_when_nothing_can_be_played() {
+    let folder = tempfile::tempdir().unwrap();
+    let broken = folder.path().join("broken.mp3");
+    std::fs::write(&broken, "not music").unwrap();
+    let rig = Rig::new();
+    rig.player.set_repeat(Repeat::All);
+    rig.player.play(vec![at(&broken), at(&broken)], 0);
+    rig.wait_event(|event| matches!(event, Event::TrackFailed { .. }));
+    rig.wait("the end", |now| {
+        now.status == Status::Stopped && now.queue_revision > 1
+    });
 }
 
 #[test]

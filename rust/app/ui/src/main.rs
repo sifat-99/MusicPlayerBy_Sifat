@@ -9,8 +9,12 @@ mod online;
 mod pages;
 mod parts;
 mod player;
+mod search;
 mod settings;
+mod sheet;
 mod shell;
+mod stage;
+mod swipe;
 
 fn main() {
     console_error_panic_hook::set_once();

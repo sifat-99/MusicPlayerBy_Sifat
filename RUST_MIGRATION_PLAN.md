@@ -287,10 +287,10 @@ An IPA must be signed with an Apple developer account to run on an iPhone. A fre
 
 ### Phase 7: YouTube Music (L) - works on a Mac and on a phone
 
-The main feature since 2026-12-30: Home shows YouTube Music, and songs on the device have the other tabs.
+The main feature since 2026-12-30: Home and Search show YouTube Music; songs on the device are in the Library.
 
-- **Finding songs** (`zofio-online`): search for songs or videos, today's hits, playlists, and similar songs that follow by themselves. It asks what the YouTube Music website asks, without an account. There is no official way to do this: Google's own search allows [100 searches a day](https://developers.google.com/youtube/v3/determine_quota_cost), shared by all users. When YouTube changes its answers, `cargo run -p zofio-online --example ask` shows what is no longer understood.
-- **Playing songs** (`player_page.rs`, `player.js`): YouTube's own embedded player in a page of its own, so that YouTube's script cannot reach the app's commands. YouTube turns down pages without a web address, so desktop apps serve this page at `localhost`, and Android at `player.localhost`.
+- **Finding songs** (`zofio-online`): popular songs, mixes, languages and moods, search, and similar songs that follow by themselves. Only official songs are shown; music videos can be searched for when that is turned on in the settings, and other videos never appear. It asks what the YouTube Music website asks, without an account. There is no official way to do this: Google's own search allows [100 searches a day](https://developers.google.com/youtube/v3/determine_quota_cost), shared by all users. When YouTube changes its answers, `cargo run -p zofio-online --example ask` shows what is no longer understood.
+- **Playing songs** (`player_page.rs`, `player.js`): YouTube's own embedded player in a page of its own, so that YouTube's script cannot reach the app's commands. For official songs it shows the album cover and nothing else, so it stands exactly where the cover belongs. YouTube turns down pages without a web address, so desktop apps serve this page at `localhost`, and Android at `player.localhost`.
 - **[YouTube's rules](https://developers.google.com/youtube/terms/developer-policies):** the player stays visible on every page, at least 200x200 px, with nothing in front of it. Online songs pause when the app leaves the phone's screen, and cannot be downloaded.
 
 | Check (2026-12-30) | Result |
@@ -309,6 +309,36 @@ The main feature since 2026-12-30: Home shows YouTube Music, and songs on the de
 **Left out:** signing in, the user's own YouTube playlists, lyrics, and the notification for online songs.
 
 **Before a release:** YouTube asks apps to [identify themselves](https://developers.google.com/youtube/terms/required-minimum-functionality) with an address made from the app's ID. The page passes that ID along, but its own address is `localhost`.
+
+### Phase 7b: Session and new design - built 2027-01-02
+
+**The app goes on where it was.** What plays, the whole queue and the place in the song are saved while music plays (`keeper.rs`, table `session`). Closing the app, swiping it away on the phone, or a crash leaves the song paused; the next start shows it again, for songs on the device and from YouTube Music.
+
+**New design, "Sleeve".** Several designs were drawn with real songs and compared in a browser; this one was chosen.
+
+- The colors of the whole app come from the cover of the current song (`color.rs`). This can be turned off.
+- One cover (`stage.rs`) glides between the small and the large player. It is also the place of YouTube's player.
+- The line in the player waves while music plays and is calm while it is paused. Popular songs turn like sleeves in a crate.
+- Swipe the small player left or right for the next or previous song and up for the large one; pull the large one or a sheet down to close it.
+- Also new: playlists, "Played lately", the queue with "Play next", repeat, and a sleep timer.
+- Nothing moves if the system asks for less motion.
+
+| Check (2027-01-02) | Result |
+|---|---|
+| Every screen in a browser, at phone and desktop size, with 150% text, without internet, without songs, and while loading | Works |
+| Scrolling, opening pages and the player, with 5000 songs on the device | 60 pictures a second; the slowest took 34 ms |
+| Mac app: a YouTube song, app closed and opened again | Paused at the same place; "Play" goes on from there |
+| Mac app: a song on the device, app killed without warning | The song and the place, at most 10 seconds old, were saved |
+| Music videos turned off | The app asks YouTube for songs only |
+
+| Android 17 phone: installed over the previous version | Starts in 0.2 seconds; the songs on the device are still listed |
+| Phone: a YouTube song, app closed and opened again | Paused at the same place; "Play" goes on from there |
+| Phone: a song on the device, playing in the background, app closed and opened again | Kept playing in the background; paused at the same place after closing |
+| Phone: changing pages, opening the player, scrolling 123 songs | 1 to 2% of the pictures came late |
+
+**Not checked yet:** Windows, Linux, older Android versions, and sound (all tests were muted).
+
+**Ads:** YouTube decides whether its player shows one. YouTube's terms do not allow apps to remove them, so this app does not. Songs on the device never have any.
 
 ### Phase 8: Release and cutover (M)
 
@@ -356,6 +386,8 @@ Checked on this Mac: Rust 1.101.0 is installed. Flutter and full Xcode are not, 
 
 1. **UI stack:** decided on 2026-12-29: Tauri 2 + Leptos.
 2. **Online music:** decided on 2026-12-29: offline first, then YouTube through its embedded player. This gives up background play and downloads for online songs. Since 2026-12-30, YouTube Music is the main feature, and the iPhone version comes later.
+
+   On 2027-01-02: songs only, with music videos as a setting that is off at first. No accounts and no paid services.
 
    Without `rustypipe`, the app no longer has to be GPL-3.0, so the licence is a free choice.
 3. **Platforms:** decided on 2026-12-30: Android (APK), macOS (DMG), iPhone (IPA), Windows (EXE) and Linux. Screens are designed for phones first and adapt to desktop windows. macOS comes first because it can be tested on this machine.
